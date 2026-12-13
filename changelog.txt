@@ -1,3 +1,7 @@
+v0.1.12
+- Add camera selection for sessions with onboards: "Cameras / Onboards" item in the context menu and a camera chooser before playback (setting: Ask which camera to play)
+- A selected camera is requested from the HLS endpoint first, so the right feed plays
+
 v0.1.11
 - Fix missing thumbnails: build the full image URL from the image id returned by the API
 

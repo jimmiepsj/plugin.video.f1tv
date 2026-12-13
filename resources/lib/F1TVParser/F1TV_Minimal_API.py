@@ -360,6 +360,50 @@ class F1TV_API:
             return None
         return response.get('resultObj')
 
+    def getModernStreams(self, content_id):
+        """Return the cameras of a session: {'picture': id, 'streams': [...]}.
+
+        Each stream has title, type ('obc' = driver onboard), channel_id
+        (None for the default feed), driver, team and number.
+        """
+        catalog = self.getModernVideoCatalog(content_id)
+        containers = catalog.get('containers') if isinstance(catalog, dict) else None
+        if not isinstance(containers, list) or not containers:
+            return {'picture': None, 'streams': []}
+        metadata = containers[0].get('metadata') if isinstance(containers[0], dict) else None
+        if not isinstance(metadata, dict):
+            return {'picture': None, 'streams': []}
+
+        if not metadata.get('additionalStreams'):
+            xbmc.log(
+                'F1 TV: no additionalStreams for {} (metadata keys: {})'.format(
+                    content_id, sorted(metadata.keys())
+                ),
+                xbmc.LOGINFO
+            )
+        streams = []
+        for item in metadata.get('additionalStreams') or []:
+            if not isinstance(item, dict):
+                continue
+            channel_id = item.get('channelId')
+            if channel_id in (None, ''):
+                playback_url = item.get('playbackUrl')
+                match = re.search(r'[?&]channelId=(\d+)', playback_url) if isinstance(playback_url, string_types) else None
+                channel_id = match.group(1) if match else None
+            driver = ' '.join(
+                part for part in (item.get('driverFirstName'), item.get('driverLastName'))
+                if isinstance(part, string_types) and part
+            )
+            streams.append({
+                'title': item.get('title') or '',
+                'type': item.get('type') or '',
+                'channel_id': str(channel_id) if channel_id not in (None, '') else None,
+                'driver': driver,
+                'team': item.get('teamName') or '',
+                'number': item.get('racingNumber') or 0
+            })
+        return {'picture': metadata.get('pictureUrl'), 'streams': streams}
+
     def getDashFeatureSteering(self, content_id, tech_pack="F1_FER", video_type="FER", obc="true", extra_headers=None):
         """Get DASH feature steering data for a content item."""
         params = {
@@ -395,8 +439,34 @@ class F1TV_API:
             return None
         return response.get('resultObj')
 
+    def _getModernHlsManifest(self, content_id, channel_id=None):
+        """Return (manifest_url, 'hls', entitlement_token); url/type None if absent."""
+        playback = self.getModernPlayback(content_id, channel_id=channel_id)
+        if not isinstance(playback, dict):
+            return None, None, None
+
+        entitlement_token = playback.get('entitlementToken')
+        tme = playback.get('tme')
+        if isinstance(tme, dict):
+            for feed in tme.get('feeds', []):
+                feed_url = feed.get('url')
+                if isinstance(feed_url, string_types):
+                    return feed_url, 'hls', entitlement_token
+        return None, None, entitlement_token
+
     def getModernManifest(self, content_id, channel_id=None):
-        """Return (manifest_url, manifest_type, entitlement_token) for modern playback."""
+        """Return (manifest_url, manifest_type, entitlement_token) for modern playback.
+
+        A specific camera (channel_id) only exists on the HLS play endpoint, so
+        it is asked for first; the DASH steering has no notion of channels and
+        would always return the main feed.
+        """
+        hls_result = None
+        if channel_id is not None:
+            hls_result = self._getModernHlsManifest(content_id, channel_id)
+            if hls_result[0]:
+                return hls_result
+
         headers = {}
         catalog = self.getModernVideoCatalog(content_id)
         if isinstance(catalog, dict):
@@ -419,18 +489,9 @@ class F1TV_API:
                     if isinstance(manifest_url, string_types):
                         return manifest_url, 'mpd', None
 
-        playback = self.getModernPlayback(content_id, channel_id=channel_id)
-        if not isinstance(playback, dict):
-            return None, None, None
-
-        entitlement_token = playback.get('entitlementToken')
-        tme = playback.get('tme')
-        if isinstance(tme, dict):
-            for feed in tme.get('feeds', []):
-                feed_url = feed.get('url')
-                if isinstance(feed_url, string_types):
-                    return feed_url, 'hls', entitlement_token
-        return None, None, entitlement_token
+        if hls_result is None:
+            hls_result = self._getModernHlsManifest(content_id, channel_id)
+        return hls_result
 
     def getEventMetadata(self,event_uid):
         """ Get Event object from API by supplying event_uid"""

@@ -214,6 +214,15 @@ def _add_modern_cards(cards):
             list_item.setProperty('IsPlayable', 'true')
             url = get_url(action='playModernContent', content_id=content_id)
             is_folder = False
+            cameras_url = get_url(
+                action='list_modern_channels',
+                content_id=content_id,
+                content_title=title
+            )
+            cameras_label = _ADDON.getLocalizedString(40012) or 'Cameras / Onboards'
+            list_item.addContextMenuItems(
+                [(cameras_label, 'Container.Update({})'.format(cameras_url))]
+            )
         elif page_id:
             url = get_url(
                 action='list_modern_page',
@@ -255,6 +264,49 @@ def list_modern_content(content_id, content_title):
                     'metadata': metadata
                 })
     _add_modern_cards(cards)
+    xbmcplugin.addSortMethod(_handle, xbmcplugin.SORT_METHOD_UNSORTED)
+    xbmcplugin.endOfDirectory(_handle)
+
+
+def _camera_label(stream, fallback_title=''):
+    if stream['type'] == 'obc' and stream['driver']:
+        label = stream['driver']
+        if stream['team']:
+            label += ' ({})'.format(stream['team'])
+        if stream['number']:
+            label += ' #{}'.format(stream['number'])
+        return label
+    return stream['title'] or fallback_title
+
+
+def list_modern_channels(content_id, content_title):
+    """List the cameras (main feed, data channels, driver onboards) of a session."""
+    xbmcplugin.setPluginCategory(_handle, content_title)
+    xbmcplugin.setContent(_handle, 'videos')
+    try:
+        data = _api_manager.getModernStreams(content_id)
+    except Exception as error:
+        xbmc.log('F1 TV cameras lookup failed for {}: {}'.format(content_id, error), xbmc.LOGERROR)
+        data = {'picture': None, 'streams': []}
+    xbmc.log('F1 TV cameras for {}: {} streams'.format(content_id, len(data.get('streams', []))), xbmc.LOGINFO)
+    image = _image_url(data.get('picture'))
+    for stream in data.get('streams', []):
+        label = _camera_label(stream, content_title)
+        list_item = xbmcgui.ListItem(label=label)
+        if image:
+            list_item.setArt({'thumb': image, 'icon': image, 'fanart': image})
+        _set_video_info(list_item, {
+            'title': label,
+            'genre': 'Motorsport',
+            'mediatype': 'video'
+        })
+        list_item.setProperty('IsPlayable', 'true')
+        play_params = {'action': 'playModernContent', 'content_id': content_id}
+        if stream['channel_id']:
+            play_params['channel_id'] = stream['channel_id']
+        xbmcplugin.addDirectoryItem(_handle, get_url(**play_params), list_item, False)
+    if not data.get('streams'):
+        xbmcgui.Dialog().notification('F1 TV', 'No extra cameras for this video.', '', 4000)
     xbmcplugin.addSortMethod(_handle, xbmcplugin.SORT_METHOD_UNSORTED)
     xbmcplugin.endOfDirectory(_handle)
 
@@ -724,7 +776,34 @@ def playAdaptiveStream(stream_url, manifest_type='hls', entitlement_token=None):
 
     xbmcplugin.setResolvedUrl(_handle, True, listitem=play_item)
 
+def _choose_camera(content_id):
+    """Ask which camera to play. Returns (cancelled, channel_id)."""
+    try:
+        streams = [
+            stream for stream in _api_manager.getModernStreams(content_id).get('streams', [])
+            if stream['channel_id']
+        ]
+    except Exception as error:
+        xbmc.log('F1 TV camera lookup failed for {}: {}'.format(content_id, error), xbmc.LOGERROR)
+        streams = []
+    if not streams:
+        xbmcgui.Dialog().notification('F1 TV', 'No extra cameras found for this video.', '', 3000)
+        return False, None
+    labels = ['Main feed'] + [_camera_label(stream) for stream in streams]
+    choice = xbmcgui.Dialog().select('Camera', labels)
+    if choice < 0:
+        return True, None
+    if choice == 0:
+        return False, None
+    return False, streams[choice - 1]['channel_id']
+
+
 def playModernContent(content_id, channel_id=None):
+    if channel_id is None and _ADDON.getSetting('ask_camera') == 'true':
+        cancelled, channel_id = _choose_camera(content_id)
+        if cancelled:
+            xbmcplugin.setResolvedUrl(_handle, False, xbmcgui.ListItem())
+            return
     lookup_started = time.time()
     try:
         stream_url, manifest_type, entitlement_token = _api_manager.getModernManifest(
@@ -738,6 +817,14 @@ def playModernContent(content_id, channel_id=None):
             ),
             xbmc.LOGDEBUG
         )
+    xbmc.log(
+        'F1 TV playback: content_id={} channel_id={} manifest={} token={}'.format(
+            content_id, channel_id, manifest_type, bool(entitlement_token)
+        ),
+        xbmc.LOGINFO
+    )
+    if channel_id and manifest_type == 'mpd':
+        xbmcgui.Dialog().notification('F1 TV', 'Selected camera unavailable; playing the main feed.', '', 5000)
     if manifest_type == 'mpd':
         playAdaptiveStream(stream_url, 'mpd', entitlement_token)
     elif manifest_type == 'hls':
@@ -783,6 +870,8 @@ def router(paramstring):
             list_modern_page(params['page_id'], params['page_title'])
         elif params['action'] == 'list_modern_content':
             list_modern_content(params['content_id'], params['content_title'])
+        elif params['action'] == 'list_modern_channels':
+            list_modern_channels(params['content_id'], params['content_title'])
         elif params['action'] == 'search_modern_content':
             search_modern_content()
         elif params['action'] == 'list_season_events':

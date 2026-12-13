@@ -73,3 +73,11 @@ msgstr "Paste the complete F1 TV return URL"
 msgctxt "#40011"
 msgid "Search F1 TV"
 msgstr "Search F1 TV"
+
+msgctxt "#40012"
+msgid "Cameras / Onboards"
+msgstr "Cameras / Onboards"
+
+msgctxt "#40013"
+msgid "Ask which camera to play"
+msgstr "Ask which camera to play"

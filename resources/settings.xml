@@ -8,5 +8,6 @@
     <setting label="40005" type="text" id="license_api_key" option="hidden" default="" />
     <setting label="40006" type="text" id="license_url" default="https://v3.license.tiled.media/renew" />
     <setting label="40007" type="text" id="refresh_token" option="hidden" default="" />
+    <setting label="40013" type="bool" id="ask_camera" default="true"/>
 </settings>
 

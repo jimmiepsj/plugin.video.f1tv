@@ -13,3 +13,11 @@ msgstr ""
 msgctxt "#40011"
 msgid "Search F1 TV"
 msgstr "Procurar na F1TV"
+
+msgctxt "#40012"
+msgid "Cameras / Onboards"
+msgstr "Câmeras / Onboards"
+
+msgctxt "#40013"
+msgid "Ask which camera to play"
+msgstr "Perguntar qual câmera tocar"

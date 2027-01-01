@@ -1,3 +1,13 @@
+v0.1.15
+- Botão do menu de câmeras ao gosto do usuário: no primeiro vídeo com
+  suporte a multicâmera, o addon pergunta qual botão do controle ou do
+  teclado deve abrir o menu de câmeras e captura o botão pressionado
+  (código bruto gravado no keymap), funcionando em qualquer dispositivo
+  Android/Google TV sem tabela específica por aparelho ou controle.
+  Voltar pula a pergunta, que é feita uma única vez; remapear continua
+  disponível nas configurações do addon. Tecla C e botão amarelo seguem
+  funcionando como antes
+
 v0.1.14
 - Navegação e reprodução instantâneas: login uma única vez ao abrir o
   addon, sessão salva e reutilizada em todas as telas e vídeos (também

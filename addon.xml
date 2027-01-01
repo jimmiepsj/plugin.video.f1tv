@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.video.f1tv" name="F1TV" version="0.1.14" provider-name="jimmiepsj">
+<addon id="plugin.video.f1tv" name="F1TV" version="0.1.15" provider-name="jimmiepsj">
     <requires>
         <import addon="xbmc.python" version="3.0.1"/>
         <import addon="script.module.requests" version="2.9.1"/>
@@ -23,8 +23,8 @@
         <platform>all</platform>
         <license>MIT</license>
         <source>https://github.com/jimmiepsj/plugin.video.f1tv</source>
-        <news lang="en_GB">v0.1.14: instant navigation and playback (sign in once, session saved and reused, only the next screen preloaded), TV mode in Kodi Programs (full-screen sidebar and shelves), in-video camera menu on C/yellow button, HLS preferred with DASH fallback, ambient audio by default, hero carousel on top of home, menu labels in the user language, Wall view on internal subsections, complete archive seasons, session/account and cache fixes, legacy code removed, Kodi repository publishing fixed. Full history in changelog.txt.</news>
-        <news lang="pt_BR">v0.1.14: navegação e reprodução instantâneas (login uma vez, sessão salva e reutilizada, pré-carga só da próxima tela), modo TV nos Programas do Kodi (tela cheia com barra lateral e prateleiras), menu de câmeras no vídeo pela tecla C/botão amarelo, HLS preferencial com DASH como alternativa, áudio ambiente por padrão, carrossel no topo da página inicial, menu no idioma do usuário, Parede nas subseções internas, temporadas do arquivo completas, correções de sessão/conta e cache, código legado removido, publicação do repositório Kodi corrigida. Histórico completo no changelog.txt.</news>
+        <news lang="en_GB">v0.1.15: on the first multicamera video the add-on asks which remote/keyboard button should open the camera menu and captures it, so any Android/Google TV remote works without a per-device table; remapping stays in settings. v0.1.14: instant navigation and playback (sign in once, session saved and reused, only the next screen preloaded), TV mode in Kodi Programs (full-screen sidebar and shelves), in-video camera menu on C/yellow button, HLS preferred with DASH fallback, ambient audio by default, hero carousel on top of home, menu labels in the user language, Wall view on internal subsections, complete archive seasons, session/account and cache fixes, legacy code removed, Kodi repository publishing fixed. Full history in changelog.txt.</news>
+        <news lang="pt_BR">v0.1.15: no primeiro vídeo com multicâmera o addon pergunta qual botão do controle/teclado deve abrir o menu de câmeras e captura o botão pressionado, para qualquer controle Android/Google TV funcionar sem tabela por dispositivo; remapear fica nas configurações. v0.1.14: navegação e reprodução instantâneas (login uma vez, sessão salva e reutilizada, pré-carga só da próxima tela), modo TV nos Programas do Kodi (tela cheia com barra lateral e prateleiras), menu de câmeras no vídeo pela tecla C/botão amarelo, HLS preferencial com DASH como alternativa, áudio ambiente por padrão, carrossel no topo da página inicial, menu no idioma do usuário, Parede nas subseções internas, temporadas do arquivo completas, correções de sessão/conta e cache, código legado removido, publicação do repositório Kodi corrigida. Histórico completo no changelog.txt.</news>
         <assets>
             <icon>resources/F1TV_Logo.png</icon>
         </assets>

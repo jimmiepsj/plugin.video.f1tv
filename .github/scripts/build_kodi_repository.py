@@ -137,15 +137,18 @@ def _write_repository_index(output_path, addon_manifests):
 
 
 def _write_download_index(output_path, addon_version, repository_version):
+    # Kodi's HTTP directory parser lists links by their text, so the
+    # link text must be the file name itself or no .zip shows up in
+    # the file manager.
     links = (
-        ('repository.jimmiepsj-{}.zip'.format(repository_version), 'Kodi repository'),
-        ('plugin.video.f1tv-{}.zip'.format(addon_version), 'F1 TV Kodi add-on'),
-        ('addons.xml', 'Add-on index'),
-        ('addons.xml.md5', 'Add-on index checksum'),
+        'repository.jimmiepsj-{}.zip'.format(repository_version),
+        'plugin.video.f1tv-{}.zip'.format(addon_version),
+        'addons.xml',
+        'addons.xml.md5',
     )
     link_items = '\n'.join(
-        '        <li><a href="{}">{}</a></li>'.format(filename, label)
-        for filename, label in links
+        '        <li><a href="{0}">{0}</a></li>'.format(filename)
+        for filename in links
     )
     page = """<!doctype html>
 <html lang="en">

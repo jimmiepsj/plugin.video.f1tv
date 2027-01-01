@@ -39,7 +39,7 @@ def _card_entry(card):
         for action in card.get('actions') or []:
             uri = action.get('uri') if isinstance(action, dict) else None
             if isinstance(uri, str):
-                match = re.search(r'/PAGE/([0-9]+)/', uri)
+                match = re.search(r'/PAGE/([0-9]+)(?:/|$)', uri)
                 if match:
                     page_id = match.group(1)
                     break
@@ -140,12 +140,22 @@ class TvWindow(xbmcgui.WindowXML):
         self.setFocusId(SIDEBAR)
 
     def _load_page(self, page_id):
-        rails = self.plugin._api_manager.getHomeRails(page_id=page_id)
+        try:
+            rails = self.plugin._api_manager.getHomeRails(page_id=page_id)
+        except Exception as error:
+            xbmc.log('F1 TV TV mode page failed: {}'.format(error),
+                     xbmc.LOGERROR)
+            return []
         return _rail_entries(rails)
 
     def _load_bundle(self, content_id):
-        catalog = self.plugin._api_manager.getModernVideoCatalog(
-            content_id)
+        try:
+            catalog = self.plugin._api_manager.getModernVideoCatalog(
+                content_id)
+        except Exception as error:
+            xbmc.log('F1 TV TV mode bundle failed: {}'.format(error),
+                     xbmc.LOGERROR)
+            return []
         entries = []
         if isinstance(catalog, dict):
             for container in catalog.get('containers') or []:
@@ -174,8 +184,12 @@ class TvWindow(xbmcgui.WindowXML):
         title, entries = self.sections[index]
         self.stack = []
         if entries and isinstance(entries[0], tuple):
-            entries = self._load_page(entries[0][1])
-            self.sections[index] = (title, entries)
+            loaded = self._load_page(entries[0][1])
+            if loaded:
+                entries = loaded
+                self.sections[index] = (title, entries)
+            else:
+                entries = []  # keep placeholder so a retry reloads
         self._show_entries(title, entries)
 
     def _play(self, content_id, title):

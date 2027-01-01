@@ -156,3 +156,19 @@ msgstr "Não foi possível trocar de câmera."
 msgctxt "#40056"
 msgid "Home"
 msgstr "Início"
+
+msgctxt "#40057"
+msgid "Camera menu button"
+msgstr "Botão do menu de câmeras"
+
+msgctxt "#40058"
+msgid "Press the remote or keyboard button you want to use to open the camera menu during playback. Press Back to skip."
+msgstr "Pressione o botão do controle ou do teclado que você quer usar para abrir o menu de câmeras durante o vídeo. Pressione Voltar para pular."
+
+msgctxt "#40059"
+msgid "Button mapped: it now opens the camera menu during playback."
+msgstr "Botão mapeado: agora ele abre o menu de câmeras durante o vídeo."
+
+msgctxt "#40060"
+msgid "Map a button for the camera menu"
+msgstr "Mapear um botão para o menu de câmeras"

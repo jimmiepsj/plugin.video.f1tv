@@ -577,10 +577,13 @@ def list_modern_content(content_id, content_title, _depth=0):
                 metadata = item.get('metadata')
                 if not isinstance(metadata, dict):
                     continue
-                cards.append({
-                    'id': item.get('contentId'),
-                    'metadata': metadata
-                })
+                card = dict(item)
+                card['metadata'] = metadata
+                if item.get('contentId') and not metadata.get('contentId'):
+                    metadata = dict(metadata)
+                    metadata['contentId'] = item['contentId']
+                    card['metadata'] = metadata
+                cards.append(card)
     if _render_cards_flattened(cards, context_title=content_title, depth=_depth):
         return
     if not cards:
@@ -945,6 +948,11 @@ def _sign_in_once():
         return
     _signed_in_for = username.lower()
     api = _api_manager
+    # Bind caches to the account immediately, before the async login,
+    # so the TV mode entry never caches under an empty user.
+    manager = getattr(api, 'account_manager', None)
+    if manager is not None:
+        manager.username = username
     password = _ADDON.getSetting('pass' + 'word')
 
     def sign_in():

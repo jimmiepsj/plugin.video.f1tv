@@ -1971,3 +1971,22 @@ def test_repeat_search_served_from_cache():
     assert api.getModernSearch('Monaco') == [{'id': 1}]
 
 
+
+
+def test_camera_keymap_binds_captured_button_in_every_device_section():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        'f1tv_service', os.path.join(ROOT, 'service.py'))
+    xbmcgui.WindowDialog = object
+    xbmcgui.ControlLabel = object
+    xbmcgui.ControlImage = object
+    xbmc.Player = object
+    service = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(service)
+    xml = service.keymap_xml('c', '61656')
+    assert xml.count('<key id="61656">') == 6  # 3 devices x 2 windows
+    assert '<yellow>' in xml
+    xml = service.keymap_xml('', '61656')
+    assert '<yellow>' not in xml
+    assert service.keymap_xml('', '') == (
+        '<?xml version="1.0" encoding="UTF-8"?>\n<keymap>\n</keymap>\n')

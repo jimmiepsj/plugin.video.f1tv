@@ -4,4 +4,7 @@
     <setting label="40002" type="text" id="password" option="hidden" default=""/>
     <setting label="40013" type="text" id="camera_key" default="c"/>
     <setting label="40014" type="enum" id="quality" lvalues="40041|40042|40043" default="1"/>
+    <setting label="40060" type="action" action="NotifyAll(plugin.video.f1tv,remap_camera)"/>
+    <setting type="text" id="camera_button_code" default="" visible="false"/>
+    <setting type="text" id="camera_button_prompted" default="" visible="false"/>
 </settings>

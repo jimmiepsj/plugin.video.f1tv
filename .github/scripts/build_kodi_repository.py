@@ -52,14 +52,17 @@ def _package_paths(addon_root):
     for name in PACKAGE_DIRS:
         base = addon_root / name
         if not base.is_dir():
-            continue
+            raise FileNotFoundError(
+                'Required package directory missing: {}'.format(base))
         for path in sorted(base.rglob('*')):
             if not path.is_file() or path.is_symlink():
                 continue
             if any(part in EXCLUDED_PARTS for part in path.parts):
                 continue
             if path.suffix.lower() not in ALLOWED_SUFFIXES:
-                continue
+                raise ValueError(
+                    'Resource file would be silently dropped from the '
+                    'package: {}'.format(path))
             yield path
 
 

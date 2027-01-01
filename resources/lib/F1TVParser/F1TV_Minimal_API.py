@@ -4,27 +4,24 @@ except ImportError:
     import AccountManager
 import json
 import xbmc
-import os
-import requests
-try:
-    from urllib.parse import urlencode, urlparse
-except ImportError:
-    from urlparse import urlparse
-    from urllib import urlencode
-import time
-from datetime import datetime
-import locale
+from urllib.parse import urlencode, urlparse
 import uuid
 import re
+import threading
+import time
 import unicodedata
 
 from resources.lib.kodicache import Cache, conditional_headers
 
-string_types = (str,)
+REQUEST_TIMEOUT = (5, 30)
+_NON_CACHEABLE_MARKERS = ('CONTENT/PLAY', 'FEATURESTEERING', '/USER/', '/CONTENT/VIDEO/')
+
+def _is_cacheable(endpoint):
+    return not any(marker in endpoint for marker in _NON_CACHEABLE_MARKERS)
 
 
 def _normalize_home_title(title):
-    if not isinstance(title, string_types):
+    if not isinstance(title, str):
         return ''
     normalized = unicodedata.normalize('NFKD', title.lower())
     normalized = ''.join(
@@ -56,7 +53,7 @@ def _home_title_key(title):
 
 
 def _is_search_title(title):
-    if not isinstance(title, string_types):
+    if not isinstance(title, str):
         return False
     normalized = re.sub(r'[^a-z0-9]+', '', title.lower())
     return normalized in (
@@ -72,7 +69,7 @@ def _is_search_action(action):
     href = action.get('href')
     uri = action.get('uri')
     for value in (href, uri):
-        if not isinstance(value, string_types):
+        if not isinstance(value, str):
             continue
         path = urlparse(value).path.rstrip('/').lower()
         if path == '/search' or '/page/search/' in path:
@@ -90,283 +87,441 @@ __MODERN_API_HEADERS__ = {
     )
 }
 
-def find_manifest_url(value):
+def find_manifest_url(value, _depth=0):
     """Find an MPD or manifest URL in a variable-shaped DASH response."""
+    if _depth > 12:
+        return None
     if isinstance(value, dict):
         for key in ('manifestUrl', 'manifestURL', 'mpdUrl', 'mpdURL'):
             manifest_url = value.get(key)
-            if isinstance(manifest_url, string_types):
+            if isinstance(manifest_url, str) and manifest_url:
                 return manifest_url
         generic_url = value.get('url')
-        if isinstance(generic_url, string_types):
+        if isinstance(generic_url, str):
             lowered_url = generic_url.lower()
             if '.mpd' in lowered_url or 'manifest.dash' in lowered_url:
                 return generic_url
         for nested in value.values():
-            manifest_url = find_manifest_url(nested)
+            manifest_url = find_manifest_url(nested, _depth + 1)
             if manifest_url:
                 return manifest_url
     elif isinstance(value, list):
         for nested in value:
-            manifest_url = find_manifest_url(nested)
+            manifest_url = find_manifest_url(nested, _depth + 1)
             if manifest_url:
                 return manifest_url
     return None
 
 
-''' Parameters for different F1TV API calls'''
-__TV_API_PARAMS__ = {"event-occurrence": {"fields_to_expand": "image_urls,sessionoccurrence_urls,sessionoccurrence_urls__image_urls",
-                               "fields": "name,self,image_urls,sessionoccurrence_urls,official_name,start_date,end_date,"
-                                         "sessionoccurrence_urls__session_name,sessionoccurrence_urls__self,"
-                                         "sessionoccurrence_urls__image_urls,sessionoccurrence_urls__start_time,sessionoccurrence_urls__available_for_user,sessionoccurrence_urls__content_urls"},
-                     "race-season": {"fields": "year,name,self,eventoccurrence_urls,eventoccurrence_urls__name,eventoccurrence_urls__start_date,"
-                                          "eventoccurrence_urls__self,eventoccurrence_urls__image_urls,image_urls",
-                                "fields_to_expand": "eventoccurrence_urls,eventoccurrence_urls__image_urls,image_urls"},
-                     "session-occurrence": {"fields": "name,self,image_urls,status,channel_urls,start_time,content_urls,session_name",
-                                 "fields_to_expand": "channel_urls,image_urls,content_urls,channel_urls__image_urls,content_urls__image_urls,channel_urls__driver_urls,channel_urls__driver_urls__image_urls"},
-                     "circuit": {"fields": "name,self,eventoccurrence_urls,eventoccurrence_urls__name,eventoccurrence_urls__start_date,"
-                                          "eventoccurrence_urls__self,eventoccurrence_urls__image_urls,eventoccurrence_urls__official_name",
-                                "fields_to_expand": "eventoccurrence_urls,eventoccurrence_urls__image_urls"}
-                     }
-
 __TV_API_ENDPOINTS__ = {
-    "home":"home",
-    "seasons":"archive-filters/{year}",
-    "season":"archive",
-    "event":"video-collection/{event_uid}/sessions",
-    "event_metadata":"event-occurrence/{event_uid}/",
-    "session":"session-occurrence/{session_uid}/archive",
-    "channel":"channels/{channel_uid}",
-    "episode":"episodes/{episode_uid}",
-    "episode_playback":"episodes/{episode_slug}/playback",
-    "video-set":"video-set/{set_uid}",
-    "viewings":"/api/viewings",
-    "video_catalog":"/4.0/R/POR/WEB_DASH/ALL/CONTENT/VIDEO/{content_id}/PRO/2",
-    "dash_feature_steering":"/3.0/R/POR/WEB_DASH/ALL/FEATURESTEERING/PRO/2",
-    "hls_play":"/3.0/R/POR/WEB_HLS/ALL/CONTENT/PLAY",
-    "home_menu":"/2.0/R/POR/WEB_DASH/ALL/MENU/PRO/2",
-    "home_page":"/2.0/R/POR/WEB_DASH/ALL/PAGE/{page_id}/PRO/2",
-    "search":"/2.0/R/POR/WEB_DASH/ALL/PAGE/SEARCH/VOD/PRO/2"
+    "video_catalog": "/4.0/R/POR/WEB_DASH/ALL/CONTENT/VIDEO/{content_id}/PRO/2",
+    "dash_feature_steering": "/3.0/R/POR/WEB_DASH/ALL/FEATURESTEERING/PRO/2",
+    "hls_play": "/3.0/R/POR/WEB_HLS/ALL/CONTENT/PLAY",
+    "home_menu": "/2.0/R/POR/WEB_DASH/ALL/MENU/PRO/2",
+    "home_page": "/2.0/R/POR/WEB_DASH/ALL/PAGE/{page_id}/PRO/2",
+    "search": "/2.0/R/POR/WEB_DASH/ALL/PAGE/SEARCH/VOD/PRO/2"
 }
 
 
 class F1TV_API:
     """ Main API Object - is used to retrieve API information """
 
-    def callAPI(self, endpoint, method="GET", api_ver=2, params=None, data=None, headers=None):
-     #   locale.setlocale(locale.LC_ALL, 'en_US')
-        if int(api_ver) == 1:
-            complete_url = 'https://f1tv.formula1.com' + endpoint
-        elif int(api_ver) == 2:
-            #complete_url = 'https://f1tv-api.formula1.com/agl/1.0/deu/en/all_devices/global/' + endpoint
-            complete_url = 'https://f1tv-api.formula1.com/agl/1.0/gbr/en/all_devices/global/' + endpoint
-        else:
-            xbmc.log("Unable to make an API with invalid API version: {}".format(api_ver), xbmc.LOGERROR)
-            return
+    def callAPI(self, endpoint, params=None, force_refresh=False):
+        segment = getattr(self, 'language_segment', 'POR')
+        endpoint = endpoint.replace('/POR/', '/{}/'.format(segment))
+        if not endpoint.startswith('/') or endpoint.startswith('//'):
+            xbmc.log('F1 TV: refusing non-absolute API endpoint', xbmc.LOGERROR)
+            return None
+        complete_url = 'https://f1tv.formula1.com' + endpoint
 
-        if method.upper() == 'GET':
+        def request_headers(extra=None):
+            merged = {}
+            get_auth = getattr(self.account_manager, 'getAuthHeaders', None)
+            if callable(get_auth):
+                merged.update(get_auth())
+            merged['CorrelationId'] = 'WEB-{0}'.format(uuid.uuid4())
+            merged.setdefault('Referer', 'https://f1tv.formula1.com/')
+            merged.setdefault('Origin', 'https://f1tv.formula1.com')
+            if (
+                '/CONTENT/VIDEO/' in endpoint
+                or endpoint.endswith('FEATURESTEERING/PRO/2')
+                or endpoint.endswith('CONTENT/PLAY')
+            ):
+                merged.update(__MODERN_API_HEADERS__)
+            if extra:
+                merged.update(extra)
+            return merged
+
+        def do_request(extra_headers=None):
             session = self.account_manager.getSession()
-            if int(api_ver) == 1:
-                session.headers['CorrelationId'] = 'WEB-{0}'.format(uuid.uuid4())
-                session.headers.setdefault('Referer', 'https://f1tv.formula1.com/')
-                session.headers.setdefault('Origin', 'https://f1tv.formula1.com')
-                if (
-                    endpoint.startswith('/4.0/R/POR/WEB_DASH/ALL/CONTENT/VIDEO/')
-                    or endpoint in (
-                        __TV_API_ENDPOINTS__['dash_feature_steering'],
-                        __TV_API_ENDPOINTS__['hls_play']
-                    )
-                ):
-                    session.headers.update(__MODERN_API_HEADERS__)
-            # Check to see if we've cached the response
-            with Cache() as c:
-                if params:
-                    url_with_parameters = "{complete_url}?{parameters}".format(complete_url=complete_url,
-                                                                               parameters=urlencode(params))
-                else:
-                    url_with_parameters = complete_url
-                cached = c.get(url_with_parameters)
+            return session.get(
+                complete_url, params=params,
+                headers=request_headers(extra_headers), timeout=REQUEST_TIMEOUT, allow_redirects=False
+            )
+
+        def parse_response(response):
+            try:
+                return response.json()
+            except ValueError:
+                xbmc.log(
+                    'F1 TV API returned HTTP {} for {}; refreshing '
+                    'the session once.'.format(
+                        r.status_code, endpoint.split('?', 1)[0]),
+                    xbmc.LOGWARNING
+                )
+                return None
+
+        # GET, with cache only for catalog/menu/search style responses.
+        # Playback, steering and user responses carry signed URLs and
+        # entitlement tokens and are never written to disk.
+        cacheable = _is_cacheable(endpoint)
+        username = (getattr(getattr(self, 'account_manager', None), 'username', '') or '').strip().lower()
+        if params:
+            url_with_parameters = "{}?{}".format(complete_url, urlencode(params))
+        else:
+            url_with_parameters = complete_url
+        cache_key = '{}|{}'.format(username, url_with_parameters)
+
+        with Cache() as c:
+            cached = c.get(cache_key) if cacheable else None
+            if cached and time.time() - cached.get('timestamp', 0) > 24 * 3600:
+                cached = None
+            if cached and cached.get('fresh') and not force_refresh:
+                try:
+                    return json.loads(cached['blob'])
+                except (ValueError, TypeError, KeyError):
+                    cached = None
+            extra = conditional_headers(cached) if cached else None
+            try:
+                r = do_request(extra)
+            except Exception:
                 if cached:
-                    # If we have a fresh cached version, return it.
-                    if cached["fresh"]:
-                        return json.loads(cached["blob"])
-                    # otherwise append applicable "If-None-Match"/"If-Modified-Since" headers
-                    self.account_manager.getSession().headers.update(conditional_headers(cached))
-                # request a new version of the data
-                r = session.get(complete_url, params=params, data=data, headers=headers)
-                if r.status_code == 401:
-                    xbmc.log(
-                        'F1 TV API returned HTTP 401 for {}; refreshing the session once.'.format(
-                            endpoint.split('?', 1)[0]
-                        ),
-                        xbmc.LOGWARNING
-                    )
-                    self.account_manager.refreshSession()
-                    r = self.account_manager.getSession().get(
-                        complete_url,
-                        params=params,
-                        data=data,
-                        headers=headers
-                    )
-                if 200 == r.status_code:
-                    # add the new data and headers to the cache
-                    c.set(url_with_parameters, r.content, r.headers)
-                    return r.json()
-                if 304 == r.status_code:
-                    # the data hasn't been modified so just touch the cache with the new headers
-                    # and return the existing data
-                    c.touch(url_with_parameters, r.headers)
-                    return json.loads(cached["blob"])
+                    self._mark_stale_served()
+                    try:
+                        return json.loads(cached['blob'])
+                    except (ValueError, TypeError, KeyError):
+                        pass
+                raise
+            if r.status_code == 304 and not cached:
+                # Stale validator from somewhere else: retry unconditional.
+                r = do_request()
+            if r.status_code in (401, 403) and getattr(
+                    self.account_manager, 'refreshSession', None):
                 xbmc.log(
-                    'F1 TV API request failed with HTTP {} for {}'.format(
-                        r.status_code,
-                        endpoint.split('?', 1)[0]
-                    ),
-                    xbmc.LOGWARNING
+                    'F1 TV API returned HTTP {} for {}; refreshing the session once.'.format(
+                        r.status_code, endpoint.split('?', 1)[0]
+                    ), xbmc.LOGWARNING
                 )
+                try:
+                    refresh = self.account_manager.refreshSession
+                    try:
+                        refresh(force=True)
+                    except TypeError:
+                        refresh()
+                    r = do_request(extra)
+                except Exception:
+                    if cached:
+                        self._mark_stale_served()
+                        try:
+                            return json.loads(cached['blob'])
+                        except (ValueError, TypeError, KeyError):
+                            pass
+                    raise
+                if r.status_code == 304 and not cached:
+                    r = do_request()
+            if r.status_code == 200:
+                parsed = parse_response(r)
+                if (parsed is None or (isinstance(parsed, dict)
+                        and parsed.get('resultObj') is None)) and getattr(
+                        self.account_manager, 'refreshSession', None) \
+                        and not getattr(getattr(self, '_envelope_local', None), 'retried', False):
+                    # Session may have expired behind a 200 envelope:
+                    # renew once and retry before serving stale.
+                    local = getattr(self, '_envelope_local', None)
+                    if local is None:
+                        local = self._envelope_local = threading.local()
+                    try:
+                        local.retried = True
+                        refresh = self.account_manager.refreshSession
+                        try:
+                            refresh(force=True)
+                        except TypeError:
+                            refresh()
+                        return self.callAPI(endpoint, params=params,
+                                            force_refresh=force_refresh)
+                    except Exception:
+                        pass
+                    finally:
+                        local.retried = False
+                if parsed is None or (isinstance(parsed, dict)
+                        and not parsed.get('resultObj')):
+                    # Invalid/empty envelope: never cache it over a
+                    # good stale copy.
+                    if cached:
+                        self._mark_stale_served()
+                        try:
+                            return json.loads(cached['blob'])
+                        except (ValueError, TypeError, KeyError):
+                            pass
+                    return None
+                if cacheable:
+                    # Signed playback URLs must never reach disk, even
+                    # if a page/search payload embeds them.
+                    # Always cache the stripped form: marker scans can
+                    # be evaded by key variants/escapes.
+                    blob = json.dumps(
+                        F1TV_API._strip_playback_urls(parsed))
+                    c.set(cache_key, blob, r.headers)
+                return parsed
+            if r.status_code == 304 and cached:
+                c.touch(cache_key, r.headers)
+                try:
+                    return json.loads(cached['blob'])
+                except (ValueError, TypeError, KeyError):
+                    return None
+            xbmc.log(
+                'F1 TV API request failed with HTTP {} for {}'.format(
+                    r.status_code, endpoint.split('?', 1)[0]
+                ), xbmc.LOGWARNING
+            )
+            if cached:
+                self._mark_stale_served()
+                try:
+                    return json.loads(cached['blob'])
+                except (ValueError, TypeError, KeyError):
+                    pass
+            return None
 
+    @property
+    def last_channel_fallback(self):
+        local = getattr(self, '_fallback_local', None)
+        return bool(getattr(local, 'value', False)) if local else False
 
-        elif method.upper() == 'POST':
-            session = self.account_manager.getSession()
-            r = session.post(complete_url, params=params, data=data, headers=headers)
-            if r.status_code == 401:
-                xbmc.log(
-                    'F1 TV API returned HTTP 401 for {}; refreshing the session once.'.format(
-                        endpoint.split('?', 1)[0]
-                    ),
-                    xbmc.LOGWARNING
-                )
-                self.account_manager.refreshSession()
-                r = self.account_manager.getSession().post(
-                    complete_url,
-                    params=params,
-                    data=data,
-                    headers=headers
-                )
-            if r.ok:
-                return r.json()
-            else:
-                xbmc.log(
-                    'F1 TV API request failed with HTTP {} for {}'.format(
-                        r.status_code,
-                        endpoint.split('?', 1)[0]
-                    ),
-                    xbmc.LOGWARNING
-                )
-                return
-        else:
-            return
+    @last_channel_fallback.setter
+    def last_channel_fallback(self, value):
+        local = getattr(self, '_fallback_local', None)
+        if local is None:
+            local = self._fallback_local = threading.local()
+        local.value = bool(value)
 
-    def getFields(self, url):
-        for key in __TV_API_PARAMS__:
-            if key in url:
-                return __TV_API_PARAMS__[key]
+    def _mark_stale_served(self):
+        self._stale_count = getattr(self, '_stale_count', 0) + 1
+
+    def _stale_was_served(self):
+        local = getattr(self, '_stale_local', None)
+        snapshot = getattr(local, 'snapshot', None) if local else None
+        if snapshot is None:
+            return False
+        return getattr(self, '_stale_count', 0) != snapshot
+
+    def _clear_stale_served(self):
+        local = getattr(self, '_stale_local', None)
+        if local is None:
+            local = self._stale_local = threading.local()
+        local.snapshot = getattr(self, '_stale_count', 0)
 
     def __init__(self):
         """ Initialize by creating AccountManager object"""
+        self.language_segment = 'POR'
+        self.last_streams = None
+        self._fallback_local = threading.local()
+        self._stale_local = threading.local()
+        self._parsed_memory = {}
         self.account_manager = AccountManager.AccountManager()
 
     def login(self, username, password):
         """ Log in with supplied credentials."""
         return self.account_manager.login(username, password)
 
-    def getEpisodeStream(self,asset_url):
-        """ Get M3U8 URL for Episode """
-        post_data = {
-            "asset_url":asset_url
-        }
-        viewing_json = self.callAPI(__TV_API_ENDPOINTS__['viewings'], api_ver=1, method='POST', data=json.dumps(post_data))
-        return viewing_json["objects"][0]["tata"]["tokenised_url"]
+    def _parsed_cache_key(self, kind, identifier):
+        username = (getattr(getattr(self, 'account_manager', None), 'username', '') or '').strip().lower()
+        return 'parsed|{}|{}|{}|{}'.format(
+            kind, username, getattr(self, 'language_segment', 'POR'), identifier)
 
-    def getChannelStream(self,channel_url):
-        post_data = {
-            "channel_url":channel_url
-        }
-        viewing_json = self.callAPI(__TV_API_ENDPOINTS__['viewings'], api_ver=1, method='POST', data=json.dumps(post_data))
-        return viewing_json["tokenised_url"]
+    def _memory_key(self, kind, identifier):
+        username = (getattr(getattr(self, 'account_manager', None), 'username', '')
+                    or '').strip().lower()
+        return (kind, username, str(identifier),
+                getattr(self, 'language_segment', 'POR'))
 
-    def getSessionMetadata(self,session_uid):
-        """ Get Session Object from API by supplying uid """
-        session = self.callAPI(__TV_API_ENDPOINTS__['session'].format(session_uid=session_uid))
-        return session
-
-    def getEvent(self, event_uid):
-        """ Get Event object from API by supplying event_uid"""
-        event = self.callAPI(__TV_API_ENDPOINTS__['event'].format(event_uid=event_uid))
-        return event
-
-    def getLiveEvent(self):
-        """ Returns event_uid from API"""
+    def _parsed_cache_age(self, kind, identifier):
+        memory = getattr(self, '_parsed_memory', {})
+        key = self._memory_key(kind, identifier)
+        if key in memory:
+            age = time.time() - memory[key][0]
+            return age if age >= 0 else None
         try:
-            response = self.callAPI("home")
-        except requests.exceptions.ConnectionError as error:
-            xbmc.log(
-                'Live event lookup failed; opening the home menu without the live event: {}'.format(error),
-                xbmc.LOGWARNING
-            )
-            return None
-        if not isinstance(response, dict):
-            xbmc.log(
-                'Live event lookup returned no home data; opening the home menu without the live event.',
-                xbmc.LOGWARNING
-            )
-            return None
-        try:
-            elements = response['objects'][0]['items']
-        except (KeyError, IndexError, TypeError):
-            xbmc.log(
-                'Live event lookup returned an unexpected home response; opening the home menu without the live event.',
-                xbmc.LOGWARNING
-            )
-            return None
-        for element in elements:
-            if 'set_type_slug' in element['content_url']:
-                if element['content_url']['set_type_slug'] == 'grand-prix-header':
-                    return element['content_url']['items'][0]['content_url']['uid']
+            with Cache() as cache:
+                cached = cache.get(self._parsed_cache_key(kind, identifier))
+            if cached:
+                age = time.time() - cached.get('timestamp', 0)
+                return age if age >= 0 else None
+        except Exception:
+            pass
         return None
 
-    def getSetMetadata(self,set_uid):
-        """ Return Video-Set Object from API by supplying set_uid """
-        return self.callAPI(__TV_API_ENDPOINTS__['video-set'].format(set_uid=set_uid))
+    def _refresh_in_background(self, name, function):
+        running = getattr(self, '_background_refreshes', None)
+        if running is None:
+            running = self._background_refreshes = set()
+        lock = getattr(self, '_background_lock', None)
+        if lock is None:
+            lock = self._background_lock = threading.Lock()
+        with lock:
+            if name in running:
+                return
+            running.add(name)
 
-    def getSeason(self, year_uid):
-        """ Get Season object from API by supplying an url"""
-        params={
-            "race_season_url":year_uid
-        }
-        season = self.callAPI(__TV_API_ENDPOINTS__['season'], params=params)
-        return season['objects']
+        def run():
+            try:
+                function()
+            except Exception as error:
+                xbmc.log('F1 TV background refresh {} failed: {}'.format(
+                    name, error), xbmc.LOGDEBUG)
+            finally:
+                running.discard(name)
 
-    def getChannelMetadata(self,channel_uid):
-        """ Get Channel object from API by supplying uid"""
-        channel = self.callAPI(__TV_API_ENDPOINTS__['channel'].format(channel_uid=channel_uid))
-        return channel
+        threading.Thread(target=run, daemon=True).start()
 
-    def getEpisodeMetadata(self,episode_uid):
-        """ Get Content object from API by supplying uid"""
-        episode = self.callAPI(__TV_API_ENDPOINTS__['episode'].format(episode_uid=episode_uid))
-        return episode
+    def has_parsed_cache(self, kind, identifier, max_age=6 * 3600):
+        return self._parsed_cache_get(kind, identifier, max_age=max_age) is not None
 
-    def getEpisodePlaybackData(self,slug):
-        """ Get extended content object from API by supplying uid"""
-        episode_playback = self.callAPI(__TV_API_ENDPOINTS__['episode_playback'].format(episode_slug=slug))
-        return episode_playback['objects'][0]
+    def _parsed_cache_get(self, kind, identifier, max_age=None):
+        memory = getattr(self, '_parsed_memory', None)
+        if memory is None:
+            memory = self._parsed_memory = {}
+        key = self._memory_key(kind, identifier)
+        entry = memory.get(key)
+        if entry is not None:
+            timestamp, value = entry
+            limit = max_age if max_age is not None else 900
+            if 0 <= time.time() - timestamp <= limit:
+                return value
+        try:
+            with Cache() as cache:
+                cached = cache.get(self._parsed_cache_key(kind, identifier))
+            if not cached:
+                return None
+            if max_age is not None:
+                age = time.time() - cached.get('timestamp', 0)
+                if age < 0 or age > max_age:
+                    return None
+            elif not cached.get('fresh'):
+                return None
+            value = json.loads(cached['blob'])
+            if len(memory) >= 64:
+                memory.pop(next(iter(memory)), None)
+            memory[key] = (cached.get('timestamp', time.time()), value)
+            return value
+        except Exception:
+            return None
 
-    def getModernVideoCatalog(self, content_id):
-        """Get current F1 TV content metadata from the DASH catalog endpoint."""
+    def _parsed_cache_set(self, kind, identifier, value):
+        value = self._strip_playback_urls(value)
+        memory = getattr(self, '_parsed_memory', None)
+        if memory is None:
+            memory = self._parsed_memory = {}
+        if len(memory) >= 64:
+            memory.pop(next(iter(memory)), None)
+        memory[self._memory_key(kind, identifier)] = (time.time(), value)
+        try:
+            with Cache() as cache:
+                cache.set(self._parsed_cache_key(kind, identifier),
+                          json.dumps(value), {})
+        except Exception:
+            pass
+
+    @staticmethod
+    def _strip_playback_urls(value, depth=0):
+        if depth > 40:
+            return None
+        if isinstance(value, dict):
+            stripped = {
+                key: F1TV_API._strip_playback_urls(item, depth + 1)
+                for key, item in value.items()
+                if not isinstance(key, str) or not (
+                    re.sub(r'[^a-z0-9]', '', key.lower()).endswith(
+                        ('token', 'secret', 'apikey', 'password',
+                         'passwd', 'cookie', 'credential',
+                         'credentials', 'signature', 'playbackurl', 'key',
+                         'manifesturl', 'signedurl'))
+                    or re.sub(r'[^a-z0-9]', '', key.lower()) in (
+                    'playbackurl', 'playback_url', 'manifesturl',
+                    'mpdurl', 'mpd_url', 'hlsurl', 'hls_url', 'manifest_url',
+                    'entitlementtoken', 'entitlement_token',
+                    'ascendontoken', 'accesstoken', 'refreshtoken',
+                    'authorization', 'token', 'access_token',
+                    'refresh_token', 'ascendon_token', 'id_token',
+                    'session_token', 'subscriptiontoken', 'auth_token',
+                    'signedurl', 'streamurl', 'dashurl', 'videourl',
+                    'signed_url', 'stream_url', 'dash_url', 'video_url',
+                    'subscription_token', 'licenseurl', 'license_url',
+                    'playbackurls', 'idtoken', 'sessiontoken',
+                    'authtoken', 'bearertoken', 'jwt', 'apikey',
+                    'cookie', 'sessionid', 'clientsecret',
+                    'password', 'tokens', 'secret', 'privatekey',
+                    'passwd', 'bearer', 'auth', 'cookies', 'setcookie',
+                    'xapikey', 'entitlement', 'ascendon', 'pwd'))
+            }
+            # Camera streams may carry their channelId only inside the
+            # signed playbackUrl: keep the id, drop the URL.
+            if not stripped.get('channelId'):
+                for key, item in value.items():
+                    if isinstance(key, str) and key.lower() == 'playbackurl' \
+                            and isinstance(item, str):
+                        match = re.search(r'[?&]channelId=(\d+)', item)
+                        if match:
+                            stripped['channelId'] = match.group(1)
+            return stripped
+        if isinstance(value, list):
+            return [F1TV_API._strip_playback_urls(item, depth + 1)
+                    for item in value]
+        if isinstance(value, str) and (
+                any(marker in value.lower() for marker in
+                    ('.m3u8', '.mpd', 'manifest.dash', '%2em3u8',
+                     '%2empd', 'signature=', 'token=', 'hdnts='))
+                or re.match(r'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.',
+                            value)):
+            return None  # signed URL / JWT under any key name
+        return value
+
+    def getModernVideoCatalog(self, content_id, force_refresh=False):
+        """Get current F1 TV content metadata from the DASH catalog endpoint.
+        Cached (signed playback URLs stripped); stale copies are served
+        instantly and revalidated in the background."""
+        if not force_refresh:
+            cached = self._parsed_cache_get(
+                'catalog', content_id, max_age=6 * 3600)
+            if isinstance(cached, dict):
+                age = self._parsed_cache_age('catalog', content_id)
+                if age is not None and age > 900:
+                    self._refresh_in_background(
+                        'catalog-{}'.format(content_id),
+                        lambda: self.getModernVideoCatalog(
+                            content_id, force_refresh=True))
+                return cached
+        if not str(content_id).isdigit():
+            return None
         endpoint = __TV_API_ENDPOINTS__['video_catalog'].format(content_id=content_id)
-        response = self.callAPI(endpoint, api_ver=1)
+        self._clear_stale_served()
+        response = self.callAPI(endpoint, force_refresh=force_refresh)
         if not isinstance(response, dict):
             return None
-        return response.get('resultObj')
+        result = response.get('resultObj')
+        if isinstance(result, dict) and result \
+                and not self._stale_was_served():
+            self._parsed_cache_set(
+                'catalog', content_id, self._strip_playback_urls(result))
+        return result
 
-    def getModernStreams(self, content_id):
+    def getModernStreams(self, content_id, catalog=None):
         """Return the cameras of a session: {'picture': id, 'streams': [...]}.
 
         Each stream has title, type ('obc' = driver onboard), channel_id
         (None for the default feed), driver, team and number.
         """
-        catalog = self.getModernVideoCatalog(content_id)
+        if catalog is None:
+            catalog = self.getModernVideoCatalog(content_id)
         containers = catalog.get('containers') if isinstance(catalog, dict) else None
         if not isinstance(containers, list) or not containers:
             return {'picture': None, 'streams': []}
@@ -374,13 +529,6 @@ class F1TV_API:
         if not isinstance(metadata, dict):
             return {'picture': None, 'streams': []}
 
-        if not metadata.get('additionalStreams'):
-            xbmc.log(
-                'F1 TV: no additionalStreams for {} (metadata keys: {})'.format(
-                    content_id, sorted(metadata.keys())
-                ),
-                xbmc.LOGINFO
-            )
         streams = []
         for item in metadata.get('additionalStreams') or []:
             if not isinstance(item, dict):
@@ -388,11 +536,11 @@ class F1TV_API:
             channel_id = item.get('channelId')
             if channel_id in (None, ''):
                 playback_url = item.get('playbackUrl')
-                match = re.search(r'[?&]channelId=(\d+)', playback_url) if isinstance(playback_url, string_types) else None
+                match = re.search(r'[?&]channelId=(\d+)', playback_url) if isinstance(playback_url, str) else None
                 channel_id = match.group(1) if match else None
             driver = ' '.join(
                 part for part in (item.get('driverFirstName'), item.get('driverLastName'))
-                if isinstance(part, string_types) and part
+                if isinstance(part, str) and part
             )
             streams.append({
                 'title': item.get('title') or '',
@@ -400,11 +548,14 @@ class F1TV_API:
                 'channel_id': str(channel_id) if channel_id not in (None, '') else None,
                 'driver': driver,
                 'team': item.get('teamName') or '',
-                'number': item.get('racingNumber') or 0
+                'number': item.get('racingNumber') or 0,
+                'default': bool(item.get('default'))
             })
-        return {'picture': metadata.get('pictureUrl'), 'streams': streams}
+        result = {'picture': metadata.get('pictureUrl'), 'streams': streams}
+        self.last_streams = {'content_id': str(content_id), 'data': result}
+        return result
 
-    def getDashFeatureSteering(self, content_id, tech_pack="F1_FER", video_type="FER", obc="true", extra_headers=None):
+    def getDashFeatureSteering(self, content_id, tech_pack="F1_FER", video_type="FER", obc="true"):
         """Get DASH feature steering data for a content item."""
         params = {
             "techPack": tech_pack,
@@ -414,15 +565,13 @@ class F1TV_API:
         }
         response = self.callAPI(
             __TV_API_ENDPOINTS__['dash_feature_steering'],
-            api_ver=1,
             params=params,
-            headers=extra_headers
         )
         if not isinstance(response, dict):
             return None
         return response.get('resultObj')
 
-    def getModernPlayback(self, content_id, channel_id=None, extra_headers=None):
+    def getModernPlayback(self, content_id, channel_id=None):
         """Get current HLS playback data and entitlement for a content item."""
         params = {
             "channelId": "" if channel_id is None else str(channel_id),
@@ -431,9 +580,7 @@ class F1TV_API:
         }
         response = self.callAPI(
             __TV_API_ENDPOINTS__['hls_play'],
-            api_ver=1,
             params=params,
-            headers=extra_headers
         )
         if not isinstance(response, dict):
             return None
@@ -448,105 +595,324 @@ class F1TV_API:
         entitlement_token = playback.get('entitlementToken')
         tme = playback.get('tme')
         if isinstance(tme, dict):
-            for feed in tme.get('feeds', []):
-                feed_url = feed.get('url')
-                if isinstance(feed_url, string_types):
-                    return feed_url, 'hls', entitlement_token
+            feeds = tme.get('feeds')
+            if isinstance(feeds, list):
+                for feed in feeds:
+                    if not isinstance(feed, dict):
+                        continue
+                    feed_url = feed.get('url')
+                    if isinstance(feed_url, str) and feed_url:
+                        # No master-playlist fetch here: it cost a
+                        # full round-trip on every cold click and
+                        # InputStream Adaptive picks the rendition.
+                        return (feed_url, 'hls', entitlement_token)
         return None, None, entitlement_token
 
+
     def getModernManifest(self, content_id, channel_id=None):
-        """Return (manifest_url, manifest_type, entitlement_token) for modern playback.
+        """Return (manifest_url, manifest_type, entitlement_token).
 
-        A specific camera (channel_id) only exists on the HLS play endpoint, so
-        it is asked for first; the DASH steering has no notion of channels and
-        would always return the main feed.
+        HLS is preferred: the CONTENT/PLAY endpoint returns a signed
+        playlist URL that plays as-is, with no DRM licence negotiation.
+        The session only has to be valid when the URL is requested, which
+        the periodic credential refresh guarantees. DASH/Widevine remains
+        as a fallback for content the HLS endpoint does not serve.
+
+        The camera catalog loads in the background; opening a video
+        costs the single CONTENT/PLAY round-trip (usually prefetched).
         """
-        hls_result = None
+        self.last_channel_fallback = False
+        cache = getattr(self, '_manifest_cache', None)
+        if cache is None:
+            cache = self._manifest_cache = {}
+        username = (getattr(getattr(self, 'account_manager', None), 'username', '')
+                    or '').strip().lower()
+        key = (username, str(content_id), str(channel_id or ''))
+        if len(cache) >= 128:
+            cache.pop(next(iter(cache)), None)
+        entry = cache.get(key)
+        if entry and entry[1][1] == 'mpd' and entry[1][2]:
+            expiry = getattr(self.account_manager,
+                             '_entitlement_expires_at', None)
+            if expiry is not None and expiry <= time.time():
+                entry = None
+        if entry and 0 <= time.time() - entry[0] < 240 and entry[1][0]:
+            self.last_channel_fallback = bool(
+                len(entry) > 2 and entry[2])
+            return entry[1]
+        # Share one in-flight lookup per video: a click while the
+        # prefetch for that video is running waits on the same
+        # request instead of starting a competing duplicate.
+        inflight = getattr(self, '_manifest_inflight', None)
+        if inflight is None:
+            inflight = self._manifest_inflight = {}
+        lock = getattr(self, '_manifest_lock', None)
+        if lock is None:
+            lock = self._manifest_lock = threading.Lock()
+        with lock:
+            waiter = inflight.get(key)
+            if waiter is None:
+                waiter = inflight[key] = {'event': threading.Event(),
+                                          'result': None}
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            waiter['event'].wait(120)
+            if waiter['result'] is not None:
+                self.last_channel_fallback = bool(
+                    waiter.get('fallback'))
+                return waiter['result']
+        try:
+            result = self._getModernManifestUncached(
+                content_id, channel_id, cache, key)
+            waiter['result'] = result
+            waiter['fallback'] = self.last_channel_fallback
+            return result
+        finally:
+            with lock:
+                if inflight.get(key) is waiter:
+                    inflight.pop(key, None)
+            waiter['event'].set()
+
+    def _getModernManifestUncached(self, content_id, channel_id, cache, key):
+        results = {}
+
+        def run(name, function):
+            try:
+                results[name] = function()
+            except Exception as error:  # network errors surface via fallback
+                results[name] = error
+
+        # The catalog only feeds the camera menu; the video must not
+        # wait for it. It runs in the background and remembers the
+        # cameras when it lands.
+        def catalog_job():
+            run('catalog', lambda: self.getModernVideoCatalog(content_id))
+            catalog = results.get('catalog')
+            if isinstance(catalog, dict):
+                try:
+                    self.getModernStreams(content_id, catalog=catalog)
+                except Exception:
+                    pass
+
+        catalog_thread = threading.Thread(target=catalog_job, daemon=True)
+        catalog_thread.start()
+        hls_thread = threading.Thread(
+            target=run, args=('hls',
+                              lambda: self._getModernHlsManifest(
+                                  content_id, channel_id)))
+        hls_thread.start()
+        hls_thread.join()
+        catalog = results.get('catalog')
+
+        hls_result = results.get('hls')
+        if isinstance(hls_result, tuple) and hls_result[0]:
+            cache[key] = (time.time(), hls_result, False)
+            return hls_result
+
         if channel_id is not None:
-            hls_result = self._getModernHlsManifest(content_id, channel_id)
-            if hls_result[0]:
-                return hls_result
+            # A specific camera only exists on HLS; fall through to the
+            # main feed and let the caller tell the user.
+            main_hls = self._getModernHlsManifest(content_id)
+            if main_hls[0]:
+                self.last_channel_fallback = True
+                cache[key] = (time.time(), main_hls, True)
+                return main_hls
 
-        headers = {}
-        catalog = self.getModernVideoCatalog(content_id)
+        # HLS did not serve this content: DASH/Widevine fallback.
+        catalog_thread.join(timeout=30)
+        catalog = results.get('catalog')
+        tech_pack = "F1_FER"
+        video_type = "FER"
         if isinstance(catalog, dict):
-            steering = catalog.get('steering')
-            if isinstance(steering, dict):
-                tech_pack = catalog.get('techPack') or "F1_FER"
-                video_type = ""
-                containers = catalog.get('containers')
-                if isinstance(containers, list) and containers:
-                    metadata = containers[0].get('metadata', {})
-                    video_type = metadata.get('videoType') or ""
-                dash_result = self.getDashFeatureSteering(
-                    content_id,
-                    tech_pack=tech_pack,
-                    video_type=video_type or "FER",
-                    extra_headers=headers
-                )
-                if isinstance(dash_result, dict):
-                    manifest_url = find_manifest_url(dash_result)
-                    if isinstance(manifest_url, string_types):
-                        return manifest_url, 'mpd', None
+            tech_pack = catalog.get('techPack') or tech_pack
+            containers = catalog.get('containers')
+            if isinstance(containers, list) and containers \
+                    and isinstance(containers[0], dict):
+                metadata = containers[0].get('metadata', {})
+                if isinstance(metadata, dict):
+                    video_type = metadata.get('videoType') or video_type
+        steering = self.getDashFeatureSteering(
+            content_id, tech_pack=tech_pack, video_type=video_type)
+        if isinstance(steering, dict):
+            manifest_url = find_manifest_url(steering)
+            if isinstance(manifest_url, str):
+                entitlement = getattr(self.account_manager,
+                                      'entitlement_token', None)
+                expiry = getattr(self.account_manager,
+                                 '_entitlement_expires_at', None)
+                if entitlement and expiry is not None \
+                        and expiry <= time.time():
+                    entitlement = None
+                result = (manifest_url, 'mpd', entitlement)
+                if channel_id is not None:
+                    self.last_channel_fallback = True
+                if result[2]:
+                    cache[key] = (time.time(), result,
+                                  channel_id is not None)
+                return result
 
-        if hls_result is None:
-            hls_result = self._getModernHlsManifest(content_id, channel_id)
-        return hls_result
+        if isinstance(hls_result, tuple):
+            return hls_result
+        return None, None, getattr(self.account_manager, 'entitlement_token', None)
 
-    def getEventMetadata(self,event_uid):
-        """ Get Event object from API by supplying event_uid"""
-        event = self.callAPI(__TV_API_ENDPOINTS__['event_metadata'].format(event_uid=event_uid))
-        return event
+    def _remembered_home_page_id(self):
+        try:
+            with Cache() as cache:
+                cached = cache.get('f1tv-home-page-id-' + getattr(self, 'language_segment', 'POR'))
+            if cached:
+                page_id = json.loads(cached['blob'])
+                if str(page_id).isdigit():
+                    return str(page_id)
+        except Exception:
+            pass
+        return None
 
-    def getSeasons(self):
-        """ Get all season urls that are available at API"""
-        #test with macOS
-        now = datetime.now()
-        current_year = now.year
-        seasons = self.callAPI(__TV_API_ENDPOINTS__['seasons'].format(year=current_year+1))
-        return seasons['objects']
+    def _remember_home_page_id(self, page_id):
+        try:
+            with Cache() as cache:
+                cache.set('f1tv-home-page-id-' + getattr(self, 'language_segment', 'POR'), json.dumps(str(page_id)), {})
+        except Exception:
+            pass
 
-    def getCircuits(self):
-        """ Get all Circuit urls that are available at API"""
-        circuits = self.callAPI("/api/circuit/", api_ver=1, params={"fields": "name,eventoccurrence_urls,self"})
-        return circuits
 
-    def getCircuit(self, url):
-        """ Get Circuit object from API by supplying an url"""
-        circuit = self.callAPI(url, api_ver=1, params=__TV_API_PARAMS__["circuit"])
-        return circuit
+    def getHomeRails(self, page_id=None, force_refresh=False):
+        """Return the current F1 TV home page as displayable rails.
+        Parsed rails are cached: navigation reads the small extracted
+        structure instead of re-parsing the full page payload. Stale
+        rails (up to 6h) are served instantly and the next screen is
+        preloaded in the background."""
+        cache_id = page_id or 'home'
+        if not force_refresh:
+            cached = self._parsed_cache_get('rails', cache_id, max_age=6 * 3600)
+            if isinstance(cached, list) and cached:
+                age = self._parsed_cache_age('rails', cache_id)
+                if age is not None and age > 900:
+                    self._refresh_in_background(
+                        'rails-{}'.format(cache_id),
+                        lambda: self.getHomeRails(
+                            page_id, force_refresh=True))
+                return cached
+        self._clear_stale_served()
+        rails = self._slim_rails(self._getHomeRailsUncached(
+            page_id=page_id, force_refresh=force_refresh))
+        if rails and not self._stale_was_served():
+            self._parsed_cache_set('rails', cache_id, rails)
+            if page_id is None:
+                remembered = self._remembered_home_page_id()
+                if remembered:
+                    self._parsed_cache_set('rails', remembered, rails)
+        return rails
 
-    def getF2(self):
-        f2 = self.callAPI("/api/sets/coll_4440e712d31d42fb95c9a2145ab4dac7")
-        return f2
+    @staticmethod
+    def _slim_rails(rails):
+        """Keep only what the menus render; raw page containers carry
+        far more than that and make every cache read pay for it."""
+        slim = []
+        seen_pages = set()
+        for rail in rails or []:
+            if not isinstance(rail, dict):
+                continue
+            if rail.get('page_id'):
+                if rail['page_id'] in seen_pages:
+                    continue
+                seen_pages.add(rail['page_id'])
+            entry = {key: rail[key] for key in
+                     ('id', 'title', 'page_id', 'search') if key in rail}
+            items = []
+            for card in rail.get('items') or []:
+                if not isinstance(card, dict):
+                    continue
+                metadata = card.get('metadata') or {}
+                if not isinstance(metadata, dict):
+                    continue
+                slim_metadata = {
+                    key: metadata[key] for key in
+                    ('title', 'label', 'contentId', 'contentType',
+                     'pictureUrl', 'shortDescription', 'year',
+                     'duration', 'durationSeconds', 'runtime')
+                    if key in metadata
+                }
+                emf = metadata.get('emfAttributes')
+                if isinstance(emf, dict):
+                    slim_metadata['emfAttributes'] = {
+                        key: emf[key] for key in ('PageID', 'OBC') if key in emf
+                    }
+                actions = []
+                for action in card.get('actions') or []:
+                    if isinstance(action, dict) and action.get('uri'):
+                        actions.append({'uri': action['uri']})
+                card_entry = {'metadata': slim_metadata} if slim_metadata else {}
+                if card.get('id') is not None:
+                    card_entry['id'] = card['id']
+                if actions:
+                    card_entry['actions'] = actions
+                items.append(card_entry)
+            if items:
+                entry['items'] = items
+            slim.append(entry)
+        return slim
 
-    def getSets(self):
-        return self.getHomeRails()
-
-    def getHomeRails(self, page_id=None):
-        """Return the current F1 TV home page as displayable rails."""
+    def _getHomeRailsUncached(self, page_id=None, force_refresh=False):
         menu_links = []
+        prefetched_page = None
         if page_id is None:
-            menu = self.callAPI(__TV_API_ENDPOINTS__['home_menu'], api_ver=1)
+            remembered = self._remembered_home_page_id()
+            if remembered:
+                results = {}
+
+                def run(name, function):
+                    try:
+                        results[name] = function()
+                    except Exception as error:
+                        results[name] = error
+
+                threads = [
+                    threading.Thread(target=run, args=('menu', lambda: self.callAPI(
+                        __TV_API_ENDPOINTS__['home_menu'],
+                        force_refresh=force_refresh))),
+                    threading.Thread(target=run, args=('page', lambda: self.callAPI(
+                        __TV_API_ENDPOINTS__['home_page'].format(page_id=remembered), force_refresh=force_refresh))),
+                ]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join()
+                menu = results.get('menu')
+                if isinstance(menu, Exception):
+                    raise menu
+                prefetched_page = (remembered, results.get('page'))
+            else:
+                menu = self.callAPI(__TV_API_ENDPOINTS__['home_menu'],
+                                    force_refresh=force_refresh)
             menu_result = menu.get('resultObj') if isinstance(menu, dict) else None
             menu_items = menu_result.get('containers', []) if isinstance(menu_result, dict) else []
             home_uri = None
             for item in menu_items:
                 actions = item.get('actions', []) if isinstance(item, dict) else []
                 metadata = item.get('metadata', {}) if isinstance(item, dict) else {}
+                if not isinstance(actions, list):
+                    actions = []
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                label = metadata.get('label')
                 for action in actions:
-                    if action.get('href') == '/' or metadata.get('label', '').lower() == 'home':
+                    if not isinstance(action, dict):
+                        continue
+                    if action.get('href') == '/' or (isinstance(label, str) and label.lower() == 'home'):
                         home_uri = action.get('uri')
                         break
                 if home_uri:
                     break
             page_match = re.fullmatch(
-                r'/2\.0/R/POR/WEB_DASH/ALL/PAGE/([0-9]+)/PRO/2',
+                r'/2\.0/R/[A-Z]{3}/WEB_DASH/ALL/PAGE/([0-9]+)/PRO/2',
                 home_uri or ''
             )
             if not page_match:
                 raise ValueError('F1 TV menu did not identify a valid home page.')
             page_id = page_match.group(1)
+            self._remember_home_page_id(page_id)
 
             for item in menu_items:
                 if not isinstance(item, dict):
@@ -597,10 +963,13 @@ class F1TV_API:
 
         if not str(page_id).isdigit():
             raise ValueError('F1 TV page identifier is invalid.')
-        page = self.callAPI(
-            __TV_API_ENDPOINTS__['home_page'].format(page_id=page_id),
-            api_ver=1
-        )
+        if prefetched_page and prefetched_page[0] == str(page_id) \
+                and isinstance(prefetched_page[1], dict):
+            page = prefetched_page[1]
+        else:
+            page = self.callAPI(
+                __TV_API_ENDPOINTS__['home_page'].format(page_id=page_id), force_refresh=force_refresh
+            )
         page_result = page.get('resultObj') if isinstance(page, dict) else None
         containers = page_result.get('containers', []) if isinstance(page_result, dict) else []
         if not isinstance(containers, list):
@@ -627,7 +996,10 @@ class F1TV_API:
             elif items:
                 title = pending_title
                 pending_title = ''
-            if title and items:
+            if items:
+                # Untitled containers still carry content (archive
+                # seasons chunk events across them); dropping them
+                # truncated seasons to the first titled chunk.
                 rails.append({
                     'id': str(container.get('id', '')),
                     'title': title,
@@ -655,21 +1027,94 @@ class F1TV_API:
             if _is_home_survey_title(title):
                 continue
             title_key = _home_title_key(title)
-            if title_key in seen_titles:
-                continue
-            seen_titles.add(title_key)
+            if title_key:
+                if title_key in seen_titles:
+                    continue
+                seen_titles.add(title_key)
             items.append(item)
         return items
 
-    def getModernSearch(self, query):
-        """Return video and page cards from the current F1 TV search endpoint."""
+    def getPageDeepCards(self, page_id):
+        """Every card anywhere in a page payload, however nested.
+
+        Season pages are not built alike: recent ones (2025) list
+        events flat in titled containers, older archive seasons
+        nest them deeper. Deep extraction is the season-agnostic
+        model: walk the whole payload and collect card-shaped
+        nodes, deduplicated by content id / title."""
+        if not str(page_id).isdigit():
+            return []
+        cached = self._parsed_cache_get('deep', page_id, max_age=6 * 3600)
+        if isinstance(cached, list) and cached:
+            age = self._parsed_cache_age('deep', page_id)
+            if age is not None and age > 900:
+                self._refresh_in_background(
+                    'deep-{}'.format(page_id),
+                    lambda: self._getPageDeepCardsUncached(page_id))
+            return cached
+        return self._getPageDeepCardsUncached(page_id)
+
+    def _getPageDeepCardsUncached(self, page_id):
+        self._clear_stale_served()
+        page = self.callAPI(
+            __TV_API_ENDPOINTS__['home_page'].format(page_id=page_id),
+            force_refresh=True)
+        cards = []
+        seen = set()
+
+        def walk(node):
+            if isinstance(node, dict):
+                metadata = node.get('metadata')
+                if isinstance(metadata, dict) and (
+                        metadata.get('title') or metadata.get('label')) and (
+                        metadata.get('contentId') is not None
+                        or node.get('actions')):
+                    key = (str(metadata.get('contentId')),
+                           metadata.get('title') or metadata.get('label'))
+                    if key not in seen:
+                        seen.add(key)
+                        cards.append(node)
+                for value in node.values():
+                    walk(value)
+            elif isinstance(node, list):
+                for value in node:
+                    walk(value)
+
+        walk(page)
+        result = self._slim_rails([{'id': 'deep', 'title': '',
+                                    'items': cards}])[0].get('items', [])
+        if result and not self._stale_was_served():
+            self._parsed_cache_set('deep', page_id, result)
+        return result
+
+    def getModernSearch(self, query, force_refresh=False):
+        """Return video and page cards from the current F1 TV search endpoint.
+        Repeat searches are served from cache instantly."""
         if not isinstance(query, str) or not query.strip():
             raise ValueError('A search term is required.')
+        cache_id = query.strip().lower()
+        if not force_refresh:
+            cached = self._parsed_cache_get('search', cache_id, max_age=6 * 3600)
+            if isinstance(cached, list):
+                age = self._parsed_cache_age('search', cache_id)
+                if age is not None and age > 900:
+                    self._refresh_in_background(
+                        'search-{}'.format(cache_id),
+                        lambda: self.getModernSearch(query, force_refresh=True))
+                return cached
+        self._clear_stale_served()
+        results = self._strip_playback_urls(
+            self._getModernSearchUncached(query, force_refresh=force_refresh))
+        if results and not self._stale_was_served():
+            self._parsed_cache_set('search', cache_id, results)
+        return results
+
+    def _getModernSearchUncached(self, query, force_refresh=False):
 
         response = self.callAPI(
             __TV_API_ENDPOINTS__['search'],
-            api_ver=1,
-            params={'search': query.strip()}
+            params={'search': query.strip()},
+            force_refresh=force_refresh
         )
         result = response.get('resultObj') if isinstance(response, dict) else None
         containers = result.get('containers') if isinstance(result, dict) else None
@@ -695,4 +1140,10 @@ class F1TV_API:
         return results
 
     def setLanguage(self, language):
-        self.account_manager.session.headers['Accept-Language'] = "{}, en".format(language.upper())
+        code = (language or 'pt').strip().lower()[:2]
+        segments = {'pt': 'POR', 'en': 'ENG', 'de': 'DEU', 'fr': 'FRA',
+                    'es': 'ESP', 'it': 'ITA', 'nl': 'NLD'}
+        self.language_segment = segments.get(code, 'ENG')
+        set_language = getattr(self.account_manager, 'setLanguage', None)
+        if callable(set_language):
+            set_language(code)

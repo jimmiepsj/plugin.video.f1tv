@@ -1,7 +1,6 @@
 # Kodi Media Center language file
 # Addon Name: F1TV Kodi Plugin
 # Addon id: plugin.video.f1tv
-# Addon Provider: BBsan2k
 msgid ""
 msgstr ""
 "Project-Id-Version: F1TV Kodi Plugin\n"
@@ -9,6 +8,14 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
+
+msgctxt "#40001"
+msgid "Username"
+msgstr "E-mail"
+
+msgctxt "#40002"
+msgid "Password"
+msgstr "Senha"
 
 msgctxt "#40011"
 msgid "Search F1 TV"
@@ -19,5 +26,133 @@ msgid "Cameras / Onboards"
 msgstr "Câmeras / Onboards"
 
 msgctxt "#40013"
-msgid "Ask which camera to play"
-msgstr "Perguntar qual câmera tocar"
+msgid "Camera key during playback (blank disables)"
+msgstr "Tecla de câmeras durante a reprodução (vazio desativa)"
+
+msgctxt "#40014"
+msgid "Initial video quality"
+msgstr "Qualidade inicial do vídeo"
+
+msgctxt "#40020"
+msgid "Settings"
+msgstr "Configurações"
+
+msgctxt "#40021"
+msgid "Playback unavailable"
+msgstr "Reprodução indisponível"
+
+msgctxt "#40022"
+msgid "The current playback URL was not returned."
+msgstr "A URL de reprodução não foi retornada."
+
+msgctxt "#40024"
+msgid "Selected camera unavailable; playing the main feed."
+msgstr "Câmera selecionada indisponível; reproduzindo o feed principal."
+
+msgctxt "#40025"
+msgid "No extra cameras for this video."
+msgstr "Sem câmeras extras para este vídeo."
+
+msgctxt "#40029"
+msgid "Cameras: press {} (or the yellow button) during playback."
+msgstr "Câmeras: pressione {} (ou o botão amarelo) durante a reprodução."
+
+msgctxt "#40026"
+msgid "F1 TV unavailable"
+msgstr "F1 TV indisponível"
+
+msgctxt "#40027"
+msgid "Could not load the current F1 TV home page."
+msgstr "Não foi possível carregar a página inicial do F1 TV."
+
+msgctxt "#40028"
+msgid "Could not load this F1 TV page."
+msgstr "Não foi possível carregar esta página do F1 TV."
+
+msgctxt "#40030"
+msgid "F1 TV search unavailable"
+msgstr "Busca do F1 TV indisponível"
+
+msgctxt "#40031"
+msgid "Could not load search results."
+msgstr "Não foi possível carregar os resultados da busca."
+
+msgctxt "#40032"
+msgid "No results found for \"{}\"."
+msgstr "Nenhum resultado para \"{}\"."
+
+msgctxt "#40033"
+msgid "F1 TV e-mail"
+msgstr "E-mail do F1 TV"
+
+msgctxt "#40034"
+msgid "F1 TV password"
+msgstr "Senha do F1 TV"
+
+msgctxt "#40035"
+msgid "F1 TV sign-in failed"
+msgstr "Falha no login do F1 TV"
+
+msgctxt "#40041"
+msgid "Adaptive (InputStream Adaptive settings)"
+msgstr "Adaptativo (configurações do InputStream Adaptive)"
+
+msgctxt "#40042"
+msgid "Fixed 1080p"
+msgstr "1080p fixo"
+
+msgctxt "#40043"
+msgid "Fixed 720p"
+msgstr "720p fixo"
+
+msgctxt "#40044"
+msgid "The selected F1 TV home section is no longer available."
+msgstr "A seção selecionada do F1 TV não está mais disponível."
+
+msgctxt "#40045"
+msgid "F1 TV playback manifest unavailable."
+msgstr "Reprodução do F1 TV indisponível."
+
+msgctxt "#40046"
+msgid "F1 TV e-mail and password are required."
+msgstr "E-mail e senha do F1 TV são obrigatórios."
+
+msgctxt "#40047"
+msgid "Unexpected error."
+msgstr "Erro inesperado."
+
+msgctxt "#40048"
+msgid "No extra cameras for this video."
+msgstr "Sem câmeras extras para este vídeo."
+
+msgctxt "#40049"
+msgid "Main feed"
+msgstr "Feed principal"
+
+msgctxt "#40050"
+msgid "Camera"
+msgstr "Câmera"
+
+msgctxt "#40051"
+msgid "Selected camera unavailable; playing the main feed."
+msgstr "Câmera selecionada indisponível; tocando o feed principal."
+
+msgctxt "#40052"
+msgid "This camera is unavailable."
+msgstr "Esta câmera está indisponível."
+
+msgctxt "#40053"
+msgid "No content available."
+msgstr "Nenhum conteúdo disponível."
+
+msgctxt "#40054"
+msgid "Motorsport"
+msgstr "Automobilismo"
+
+msgctxt "#40055"
+msgid "Could not switch camera."
+msgstr "Não foi possível trocar de câmera."
+
+msgctxt "#40056"
+msgid "Home"
+msgstr "Início"

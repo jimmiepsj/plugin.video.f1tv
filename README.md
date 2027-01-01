@@ -26,14 +26,15 @@ A declaração de dependências está em [`addon.xml`](addon.xml).
 ## Funcionalidades
 
 - Página inicial baseada nos menus e páginas do F1 TV
-- Navegação por temporadas, eventos, sessões e conjuntos de conteúdo
+- Navegação por temporadas, eventos e sessões, com o arquivo completo
 - Busca de vídeos e páginas
 - Busca na F1 TV integrada à navegação inicial e localizada conforme o idioma do Kodi
 - Seções equivalentes em inglês e português são consolidadas; a pesquisa de satisfação da F1 TV não aparece como conteúdo
 - Etapas da temporada atual exibidas diretamente, sem a seção duplicada "Post-Race"
 - Arquivo de temporadas e páginas do menu atual
-- Reprodução HLS
-- Reprodução DASH/MPD com Widevine
+- Reprodução HLS (preferencial: a URL assinada toca direto, sem negociação de licença)
+- Reprodução DASH/MPD com Widevine apenas como fallback
+- Multicâmera durante a reprodução (tecla C ou botão amarelo), sem perguntar nada antes de o vídeo abrir
 - Renovação automática de sessão
 - Login direto com e-mail e senha dentro do Kodi
 - Cache HTTP de respostas da API
@@ -72,9 +73,14 @@ Actions** uma vez e reexecute o workflow.
 
 ### Publicação de atualizações
 
-O workflow gera o ZIP versionado do add-on, o índice `addons.xml` e seu MD5, e
-publica os arquivos no GitHub Pages ao enviar alterações para `main` ou
-`develop`. Antes de publicar uma nova versão do plugin, aumente o atributo
+O workflow roda os testes em `main`, `develop` e pull requests, e publica no
+GitHub Pages apenas a partir da `main` (execução manual só publica se
+rodar na `main`), depois dos
+testes. O site segue o layout que o Kodi pede: `addons.xml` na raiz e cada
+ZIP em `<addon.id>/<addon.id>-<versão>.zip`, com o respectivo `.zip.md5`.
+A fonte do GitHub Pages precisa estar em **Settings > Pages > Build and
+deployment > Source: GitHub Actions**; se estiver em "Deploy from a branch",
+o Pages serve o README e o repositório Kodi não aparece. Antes de publicar uma nova versão do plugin, aumente o atributo
 `version` em [`addon.xml`](addon.xml); Kodi só reconhece uma atualização quando
 o número da versão é maior que o instalado.
 
@@ -82,33 +88,25 @@ o número da versão é maior que o instalado.
 
 Na primeira execução, o complemento solicita o e-mail e a senha diretamente no
 Kodi e salva os valores nas configurações. Não é necessário abrir um navegador,
-escanevar QR Code ou copiar uma URL de callback.
+escanear QR Code ou copiar uma URL de callback.
 
 O complemento inicia o OAuth da conta em Python, extrai o fluxo DaVinci observado
 pela F1 TV e envia e-mail e senha diretamente para a API de autenticação.
 Depois troca o código OAuth por tokens, solicita o subscription token, obtém o
 entitlement e salva a sessão no perfil como `f1tv_session.json`.
 
-Na próxima execução, o complemento primeiro tenta usar o refresh token ou a
-sessão local ainda válida. Quando uma credencial expira ou recebe HTTP 401, ele
+A sessão salva é vinculada ao e-mail configurado: trocar o e-mail nas
+configurações encerra o uso da sessão da conta anterior e exige um novo
+login. Na próxima execução, o complemento primeiro tenta usar o refresh
+token ou a sessão local ainda válida da mesma conta. Quando uma credencial expira ou recebe HTTP 401, ele
 tenta renovar a sessão e, se necessário, executa novamente o login direto com o
 e-mail e a senha já armazenados.
 
-### Refresh token inicial
-
-Um refresh token pode ser informado em **Configurações do complemento**. Ele
-também pode ser colocado no perfil do complemento em `f1tv_session.json`:
-
-```json
-{
-  "refresh_token": "..."
-}
-```
-
-Após uma atualização bem-sucedida, o complemento mantém no perfil o access token,
-o refresh token recebido e o horário de expiração. Tokens, refresh tokens,
-entitlements e cabeçalhos de autorização não devem ser enviados aos logs,
-compartilhados ou adicionados ao repositório.
+Após o login, o complemento mantém no perfil (`f1tv_session.json`) o access
+token, o refresh token recebido e o horário de expiração, e renova a sessão
+sozinho — não é preciso informar refresh token manualmente. Tokens, refresh
+tokens, entitlements e cabeçalhos de autorização não devem ser enviados aos
+logs, compartilhados ou adicionados ao repositório.
 
 Se uma API retornar HTTP 401, o complemento tenta atualizar a sessão uma vez e
 reexecuta a requisição. Repetições consecutivas são evitadas.
@@ -117,41 +115,34 @@ reexecuta a requisição. Repetições consecutivas são evitadas.
 
 As opções disponíveis no complemento são:
 
-- **Debug**: ativa a saída de depuração
-- **Username** e **Password**: e-mail e senha usados pelo login direto
-- **Widevine license API key**: chave opcional enviada ao endpoint de licença
-- **Widevine license URL**: endpoint usado pelo DRM Widevine
-- **Initial F1 TV refresh token**: refresh token opcional usado para iniciar ou
-  renovar a sessão
-
-Por padrão, a URL de licença é
-`https://v3.license.tiled.media/renew`.
+- **Usuário** e **Senha**: e-mail e senha usados pelo login direto
+- **Tecla de câmeras durante a reprodução**: tecla que abre o menu de câmeras durante a
+  reprodução (padrão `c`; vazio desativa o atalho inteiro, incluindo o botão
+  amarelo do controle). O menu abre na hora, a partir da lista salva no início
+  da reprodução, e a troca mantém a posição atual
+- **Qualidade inicial do vídeo**: `1080p fixo` (padrão) já começa em 1080p, `720p fixo` em 720p;
+  `Adaptativo` usa o comportamento global do InputStream Adaptive, que começa
+  numa banda estimada e sobe conforme mede a rede
 
 ## Reprodução
 
-A reprodução moderna tenta primeiro obter um manifesto DASH/MPD. Se o catálogo
-não fornecer esse manifesto, o complemento consulta o endpoint HLS e usa o
-manifesto devolvido.
-
-Para DASH, o complemento usa o `inputstream.adaptive` com:
-
-- `manifest_type=mpd`
-- Widevine
-- URL e chave de licença configuráveis
-- token de entitlement em cabeçalho da requisição
-
-Para HLS, o complemento usa o mesmo adaptador com
-`manifest_type=hls`.
+A reprodução usa primeiro o HLS: o endpoint de playback, chamado com a sessão
+válida, devolve uma URL de playlist assinada que toca direto, sem negociação
+de licença. O serviço em segundo plano renova a sessão antes de ela expirar,
+então abrir um vídeo nunca espera login ou refresh. DASH/MPD com Widevine é
+apenas fallback para conteúdo que o endpoint HLS não serve.
 
 ## Desenvolvimento
 
 ### Estrutura
 
 - `main.py`: ponto de entrada mínimo do complemento
+- `service.py`: serviço em segundo plano (tecla de câmeras, áudio ambiente, renovação da sessão)
+- `resources/lib/cameras.py`: menu e troca de câmeras durante a reprodução
 - `resources/lib/plugin.py`: rotas, menus, itens de lista e reprodução
 - `resources/lib/F1TVParser/F1TV_Minimal_API.py`: endpoints e respostas da API
 - `resources/lib/F1TVParser/AccountManager.py`: login direto, OAuth, tokens e entitlement
-- `resources/lib/kodicache.py`: cache HTTP e armazenamento de tokens
+- `resources/lib/kodicache.py`: cache HTTP em disco
 - `resources/settings.xml`: opções exibidas no Kodi
 - `tests/`: testes unitários com stubs de APIs do Kodi
 
@@ -179,9 +170,13 @@ stub em `tests/test_modern_api.py`.
 
 ## Cache e privacidade
 
-As respostas da API são armazenadas no diretório `cache` do perfil do Kodi por
-até cinco minutos. Requisições posteriores podem enviar `If-None-Match` ou
-`If-Modified-Since` quando os cabeçalhos estiverem disponíveis.
+Respostas de catálogo, menu e busca são armazenadas no diretório `cache` do
+perfil do Kodi (menus por até 15 minutos, cópia antiga servida na hora
+enquanto revalida), separadas por conta, com limite de
+arquivos e limpeza automática. Respostas de reprodução, feature steering e
+do usuário nunca são gravadas em disco, porque carregam URLs assinadas e
+tokens de entitlement. Requisições posteriores podem enviar `If-None-Match`
+ou `If-Modified-Since` quando os validadores estiverem disponíveis.
 
 A sessão fica em `f1tv_session.json`, no perfil do complemento. Cookies de sessão,
 tokens de longa duração e dados de entitlement são tratados como credenciais.

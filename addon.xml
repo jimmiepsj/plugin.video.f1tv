@@ -1,31 +1,32 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<addon id="plugin.video.f1tv" name="F1TV Kodi Plugin" version="0.1.12" provider-name="BBsan2k, TheDevFreak, HypnOS HAXX0R, lage2104">
+<addon id="plugin.video.f1tv" name="F1TV" version="0.1.14" provider-name="jimmiepsj">
     <requires>
         <import addon="xbmc.python" version="3.0.1"/>
-        <import addon="script.module.routing" version="0.2.0"/>
         <import addon="script.module.requests" version="2.9.1"/>
         <import addon="script.module.pyjwt" version="1.6.4"/>
         <import addon="inputstream.adaptive" version="21.0.0"/>
     </requires>
+    <extension point="xbmc.service" library="service.py" start="login"/>
     <extension point="xbmc.python.pluginsource" library="main.py">
         <provides>video</provides>
     </extension>
+    <extension point="xbmc.python.script" library="tv.py">
+        <provides>executable</provides>
+    </extension>
     <extension point="xbmc.addon.metadata">
         <summary lang="en_GB">Provides functionality to view stream from F1TV</summary>
-        <description lang="en_GB">Plugin for F1TV Streaming Service</description>
-        <description lang="de_DE">Plugin für F1TV</description>
-        <language></language>
+        <summary lang="pt_BR">Assista ao conteúdo do F1 TV no Kodi</summary>
+        <description lang="en_GB">Unofficial plugin for the F1 TV streaming service. Based on the original work by BBsan2k, TheDevFreak, HypnOS HAXX0R and lage2104.</description>
+        <description lang="pt_BR">Complemento não oficial para o serviço de streaming F1 TV, baseado no trabalho original de BBsan2k, TheDevFreak, HypnOS HAXX0R e lage2104.</description>
+        <language>en pt</language>
+        <reuselanguageinvoker>true</reuselanguageinvoker>
         <platform>all</platform>
         <license>MIT</license>
-        <forum></forum>
-        <website></website>
-        <email>bbsan2k@gmail.com</email>
-        <source></source>
-        <news></news>
-        <disclaimer></disclaimer>
+        <source>https://github.com/jimmiepsj/plugin.video.f1tv</source>
+        <news lang="en_GB">v0.1.14: instant navigation and playback (sign in once, session saved and reused, only the next screen preloaded), TV mode in Kodi Programs (full-screen sidebar and shelves), in-video camera menu on C/yellow button, HLS preferred with DASH fallback, ambient audio by default, hero carousel on top of home, menu labels in the user language, Wall view on internal subsections, complete archive seasons, session/account and cache fixes, legacy code removed, Kodi repository publishing fixed. Full history in changelog.txt.</news>
+        <news lang="pt_BR">v0.1.14: navegação e reprodução instantâneas (login uma vez, sessão salva e reutilizada, pré-carga só da próxima tela), modo TV nos Programas do Kodi (tela cheia com barra lateral e prateleiras), menu de câmeras no vídeo pela tecla C/botão amarelo, HLS preferencial com DASH como alternativa, áudio ambiente por padrão, carrossel no topo da página inicial, menu no idioma do usuário, Parede nas subseções internas, temporadas do arquivo completas, correções de sessão/conta e cache, código legado removido, publicação do repositório Kodi corrigida. Histórico completo no changelog.txt.</news>
         <assets>
             <icon>resources/F1TV_Logo.png</icon>
-            <fanart></fanart>
         </assets>
     </extension>
 </addon>

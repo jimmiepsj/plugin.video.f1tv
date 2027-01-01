@@ -4,43 +4,42 @@ import os
 import pyjwt as jwt
 import re
 import time
-import webbrowser
 import xbmc
-import xbmcaddon
-import xbmcgui
 import base64
 import hashlib
 import secrets
+import threading
 import uuid
 import xbmcvfs
-from resources.lib.kodicache import Store
 
-from datetime import datetime, timedelta
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import urlencode, urlparse
 
-# __ACCOUNT_API__='https://api.formula1.com/v1/account/'
-# __ACCOUNT_CREATE_SESSION__=__ACCOUNT_API__+'Subscriber/CreateSession'
-__ACCOUNT_API__='https://api.formula1.com/v2/account/'
-__ACCOUNT_CREATE_SESSION__=__ACCOUNT_API__+'subscriber/authenticate/by-password'
 
-__HEADER_CD_LANGUAGE__='de-DE'
 
-__ACCOUNT_SOCIAL_AUTHENTICATE__="https://f1tv.formula1.com/api/social-authenticate/"
-__ACCOUNT_IDENTITY_PROVIDER_URL__= "/api/identity-providers/iden_732298a17f9c458890a1877880d140f3/"
 
 __OIDC_ISSUER__ = 'https://id.formula1.com/as'
 __OIDC_CLIENT_ID__ = 'df7c78a7-b07c-4ec9-9e0e-9da2149e939f'
-__OIDC_REDIRECT_URI__ = 'https://account.formula1.com/#//login/'
 __OIDC_CONFIGURATION_URL__ = __OIDC_ISSUER__ + '/.well-known/openid-configuration'
 __OIDC_FRONTEND_CONFIG_URL__ = 'https://account.formula1.com/scripts/main.min.js'
-__OIDC_ACR_VALUES__ = 'df7178db6ded1b80e7c4a604cb5a122b'
-__OIDC_SCOPE__ = 'openid profile f1tv_groups email address'
-__OIDC_LANGUAGE__ = 'pt'
 __OIDC_USER_AGENT__ = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
     '(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36'
 )
 __OIDC_ACCEPT_LANGUAGE__ = 'pt-BR,pt;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6'
+__REQUEST_TIMEOUT__ = (5, 30)
+__LANGUAGE_SEGMENTS__ = {
+    'pt': 'POR', 'en': 'ENG', 'de': 'DEU', 'fr': 'FRA',
+    'es': 'ESP', 'it': 'ITA', 'nl': 'NLD'
+}
+__ACCEPT_LANGUAGES__ = {
+    'pt': 'pt-BR,pt;q=0.9,en;q=0.8',
+    'en': 'en-GB,en;q=0.9',
+    'de': 'de-DE,de;q=0.9,en;q=0.8',
+    'fr': 'fr-FR,fr;q=0.9,en;q=0.8',
+    'es': 'es-ES,es;q=0.9,en;q=0.8',
+    'it': 'it-IT,it;q=0.9,en;q=0.8',
+    'nl': 'nl-NL,nl;q=0.9,en;q=0.8'
+}
 __OIDC_CLIENT_HINT_HEADERS__ = {
     'sec-ch-ua': '"Not_A Brand";v="99", "Chromium";v="158", "Google Chrome";v="158"',
     'sec-ch-ua-mobile': '?0',
@@ -55,7 +54,8 @@ class AccountManager:
             return jwt.decode(token, verify=False)
 
     def _sessionFilePath(self):
-        profile_path = xbmcvfs.translatePath(xbmcaddon.Addon().getAddonInfo('profile'))
+        profile_path = xbmcvfs.translatePath(
+            'special://profile/addon_data/plugin.video.f1tv/')
         return os.path.join(profile_path, 'f1tv_session.json')
 
     def _loadSessionTokens(self):
@@ -66,23 +66,105 @@ class AccountManager:
             with open(path, 'r', encoding='utf-8') as session_file:
                 session_data = json.load(session_file)
         except (OSError, IOError, ValueError):
-            raise ValueError('Unable to read the F1 TV session file in the add-on profile.')
+            xbmc.log('F1 TV: saved session unreadable; signing in again.',
+                     xbmc.LOGWARNING)
+            return {}
         if not isinstance(session_data, dict):
-            raise ValueError('The F1 TV session file must contain a JSON object.')
+            return {}
         return session_data
 
-    def _saveSessionTokens(self, access_token, refresh_token, expires_in):
+    def _session_file_lock(self):
+        # Cross-instance lock (plugin, service and cameras each own an
+        # AccountManager over the same file): O_EXCL lockfile with a
+        # stale timeout, best effort.
+        import contextlib
+        @contextlib.contextmanager
+        def guard():
+            depths = getattr(self, '_file_lock_depths', None)
+            if depths is None:
+                depths = self._file_lock_depths = {}
+            thread_id = threading.get_ident()
+            if depths.get(thread_id):
+                depths[thread_id] += 1
+                try:
+                    yield
+                finally:
+                    depths[thread_id] -= 1
+                return
+            path = self._sessionFilePath() + '.lock'
+            try:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+            except OSError:
+                yield
+                return
+            handle = None
+            owner_token = '{}-{}'.format(os.getpid(), uuid.uuid4().hex)
+            deadline = time.time() + 190
+            while time.time() < deadline:
+                try:
+                    handle = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    os.write(handle, owner_token.encode())
+                    break
+                except OSError:
+                    try:
+                        if time.time() - os.path.getmtime(path) > 180:
+                            os.remove(path)
+                            continue
+                    except OSError:
+                        pass
+                    time.sleep(0.05)
+            depths[thread_id] = 1
+            try:
+                yield
+            finally:
+                depths[thread_id] = 0
+                if handle is not None:
+                    os.close(handle)
+                    try:
+                        with open(path, 'r') as lock_file:
+                            owner = lock_file.read().strip()
+                        if owner == owner_token:
+                            os.remove(path)
+                    except OSError:
+                        pass
+        return guard()
+
+    def _saveSessionTokens(self, access_token, refresh_token, expires_in, client_id=None, preserve_entitlement=True):
+        with self._session_file_lock():
+            self._saveSessionTokensLocked(
+                access_token, refresh_token, expires_in,
+                client_id=client_id,
+                preserve_entitlement=preserve_entitlement)
+
+    def _saveSessionTokensLocked(self, access_token, refresh_token, expires_in, client_id=None, preserve_entitlement=True):
         path = self._sessionFilePath()
         profile_path = os.path.dirname(path)
         try:
             if not os.path.isdir(profile_path):
-                os.makedirs(profile_path)
+                os.makedirs(profile_path, exist_ok=True)
+            existing = {}
+            try:
+                if os.path.isfile(path):
+                    with open(path, 'r', encoding='utf-8') as existing_file:
+                        existing = json.load(existing_file)
+            except (OSError, IOError, ValueError):
+                existing = {}
+            if not isinstance(existing, dict):
+                existing = {}
+            current_user = (getattr(self, 'username', '') or '').strip().lower()
+            if existing.get('username') != current_user:
+                existing = {}
             session_data = {
                 'access_token': access_token,
                 'refresh_token': refresh_token,
-                'expires_at': time.time() + int(expires_in)
+                'expires_at': time.time() + int(expires_in),
+                'username': (getattr(self, 'username', '') or '').strip().lower(),
+                'client_id': client_id or getattr(self, 'client_id', None),
+                'entitlement_token': existing.get('entitlement_token') if preserve_entitlement else None,
+                'entitlement_expires_at': existing.get('entitlement_expires_at') if preserve_entitlement else None,
+                'password_fingerprint': self._password_fingerprint() or existing.get('password_fingerprint')
             }
-            temporary_path = path + '.tmp'
+            temporary_path = '{}.{}.{}.tmp'.format(path, os.getpid(), uuid.uuid4().hex)
             with open(temporary_path, 'w', encoding='utf-8') as session_file:
                 json.dump(session_data, session_file)
             try:
@@ -97,47 +179,47 @@ class AccountManager:
         except (OSError, IOError, TypeError, ValueError):
             raise ValueError('Unable to save the F1 TV session file in the add-on profile.')
 
-    def _configuredRefreshToken(self):
-        return xbmcaddon.Addon().getSetting('refresh_token').strip()
+    def _password_fingerprint(self):
+        username = (getattr(self, 'username', '') or '').strip().lower()
+        password = getattr(self, 'password', '') or ''
+        if not username or not password:
+            return None
+        return hashlib.sha256(
+            (username + '\0' + password).encode('utf-8')).hexdigest()
 
-    def _findNestedString(self, value, names):
-        if isinstance(value, dict):
-            for key, nested in value.items():
-                if (
-                    isinstance(key, str) and
-                    key.lower().replace('_', '') in names
-                ):
-                    if isinstance(nested, str) and nested:
-                        return nested
-            for nested in value.values():
-                found = self._findNestedString(nested, names)
-                if found:
-                    return found
-        elif isinstance(value, list):
-            for nested in value:
-                found = self._findNestedString(nested, names)
-                if found:
-                    return found
-        return None
+    def _storedSessionBelongsToUser(self, stored_session):
+        if not (getattr(self, 'username', '') or '').strip():
+            # Cleared credentials must log out, not keep renewing the
+            # saved session forever.
+            return False
+        stored_user = stored_session.get('username')
+        current_user = (getattr(self, 'username', '') or '').strip().lower()
+        if not current_user:
+            return True
+        # Legacy session files have no username: they cannot be proven to
+        # belong to the configured account, so force one fresh sign-in.
+        return isinstance(stored_user, str) and stored_user.strip().lower() == current_user
 
-    def _findNestedValue(self, value, names):
-        if isinstance(value, dict):
-            for key, nested in value.items():
-                if (
-                    isinstance(key, str) and
-                    key.lower().replace('_', '') in names
-                ):
-                    return nested
-            for nested in value.values():
-                found = self._findNestedValue(nested, names)
-                if found is not None:
-                    return found
-        elif isinstance(value, list):
-            for nested in value:
-                found = self._findNestedValue(nested, names)
-                if found is not None:
-                    return found
-        return None
+    def setLanguage(self, language):
+        code = (language or 'pt').strip().lower()[:2]
+        self.language_segment = __LANGUAGE_SEGMENTS__.get(code, 'ENG')
+        self.accept_language = __ACCEPT_LANGUAGES__.get(code, 'en-GB,en;q=0.9')
+        self.session.headers['Accept-Language'] = self.accept_language
+
+    def getAuthHeaders(self):
+        headers = {}
+        if getattr(self, 'ascendon_token', None):
+            headers['AscendonToken'] = self.ascendon_token
+        if getattr(self, 'entitlement_token', None) and \
+                getattr(self, '_entitlement_expires_at', None) is not None \
+                and self._entitlement_expires_at > time.time():
+            headers['EntitlementToken'] = self.entitlement_token
+        elif getattr(self, 'entitlement_token', None) and \
+                getattr(self, '_entitlement_expires_at', None) is None:
+            headers['EntitlementToken'] = self.entitlement_token
+        if getattr(self, 'session_id', None):
+            headers['SessionId'] = self.session_id
+        return headers
 
     def _requestPasswordSession(self):
         username = getattr(self, 'username', '')
@@ -189,7 +271,7 @@ class AccountManager:
         ping_headers = dict(__OIDC_CLIENT_HINT_HEADERS__)
         ping_headers.update({
             'Accept': 'application/json',
-            'Accept-Language': __OIDC_ACCEPT_LANGUAGE__,
+            'Accept-Language': getattr(self, 'accept_language', __OIDC_ACCEPT_LANGUAGE__),
             'Origin': 'https://account.formula1.com',
             'Referer': 'https://account.formula1.com/',
             'Sec-Fetch-Dest': 'empty',
@@ -198,8 +280,8 @@ class AccountManager:
             'X-Requested-With': 'ping-sdk',
             'User-Agent': __OIDC_USER_AGENT__
         })
-        authorize_response = self.session.get(authorize_url, headers=ping_headers)
-        if not authorize_response.ok:
+        authorize_response = self.session.get(authorize_url, headers=ping_headers, timeout=__REQUEST_TIMEOUT__, allow_redirects=False)
+        if authorize_response.status_code != 200:
             self._raiseLoginFailure(
                 'starting the direct identity-provider authorization',
                 authorize_response
@@ -263,7 +345,8 @@ class AccountManager:
                     }
                 }
             },
-            headers=flow_headers
+            headers=flow_headers,
+            timeout=__REQUEST_TIMEOUT__, allow_redirects=False
         )
         try:
             credential_data = credential_response.json()
@@ -271,7 +354,7 @@ class AccountManager:
             raise ValueError('F1 TV returned an invalid credential response.')
         if not isinstance(credential_data, dict):
             raise ValueError('F1 TV returned an invalid credential response.')
-        if not credential_response.ok or credential_data.get('status') != 'COMPLETED':
+        if credential_response.status_code != 200 or credential_data.get('status') != 'COMPLETED':
             raise ValueError('F1 TV rejected the direct-login credentials.')
         auth_response = credential_data.get('authorizeResponse')
         authorization_code = (
@@ -293,7 +376,7 @@ class AccountManager:
         token_headers.update({
             'Accept': 'application/json',
             'Content-Type': 'application/x-www-form-urlencoded',
-            'Accept-Language': __OIDC_ACCEPT_LANGUAGE__,
+            'Accept-Language': getattr(self, 'accept_language', __OIDC_ACCEPT_LANGUAGE__),
             'Origin': 'https://account.formula1.com',
             'Referer': 'https://account.formula1.com/',
             'Sec-Fetch-Dest': 'empty',
@@ -309,9 +392,10 @@ class AccountManager:
                 'code': authorization_code,
                 'code_verifier': code_verifier
             },
-            headers=token_headers
+            headers=token_headers,
+            timeout=__REQUEST_TIMEOUT__, allow_redirects=False
         )
-        if not token_response.ok:
+        if token_response.status_code != 200:
             raise ValueError(
                 'F1 TV direct login could not exchange its authorization code (HTTP {}).'.format(
                     token_response.status_code
@@ -321,13 +405,13 @@ class AccountManager:
             token_data = token_response.json()
         except ValueError:
             raise ValueError('F1 TV returned an invalid token response.')
-        self._acceptTokenResponse(token_data)
+        self._acceptTokenResponse(token_data, client_id=client_id)
 
     def _requestDavinciConfiguration(self):
         frontend_headers = dict(__OIDC_CLIENT_HINT_HEADERS__)
         frontend_headers.update({
             'Accept': '*/*',
-            'Accept-Language': __OIDC_ACCEPT_LANGUAGE__,
+            'Accept-Language': getattr(self, 'accept_language', __OIDC_ACCEPT_LANGUAGE__),
             'Referer': 'https://account.formula1.com/',
             'Sec-Fetch-Dest': 'script',
             'Sec-Fetch-Mode': 'no-cors',
@@ -336,9 +420,10 @@ class AccountManager:
         })
         response = self.session.get(
             __OIDC_FRONTEND_CONFIG_URL__,
-            headers=frontend_headers
+            headers=frontend_headers,
+            timeout=__REQUEST_TIMEOUT__, allow_redirects=False
         )
-        if not response.ok:
+        if response.status_code != 200:
             raise ValueError(
                 'Unable to retrieve the F1 TV sign-in configuration (HTTP {}).'.format(
                     response.status_code
@@ -346,31 +431,39 @@ class AccountManager:
             )
 
         frontend_config = getattr(response, 'text', '') or ''
-        davinci_match = re.search(r'\bdavinci:\{([^}]*)\}', frontend_config)
+        davinci_match = re.search(r'\bdavinci\s*:', frontend_config)
         if not davinci_match:
             raise ValueError('The F1 TV sign-in configuration is invalid.')
 
-        davinci_config = davinci_match.group(1)
-        client_match = re.search(r'\bclientId:"([^"]+)"', davinci_config)
-        policy_match = re.search(r'\bacrValues:"([^"]+)"', davinci_config)
+        davinci_config = frontend_config[davinci_match.start():davinci_match.start() + 2000]
+        client_match = re.search(r"\bclientId\s*:\s*[\"']([^\"']+)[\"']", davinci_config)
+        policy_match = re.search(r"\bacrValues\s*:\s*[\"']([^\"']+)[\"']", davinci_config)
         if not client_match or not policy_match:
             raise ValueError('The F1 TV sign-in configuration is incomplete.')
         return client_match.group(1), policy_match.group(1)
 
     def _accessTokenIsFresh(self, access_token, expires_at=None):
-        if isinstance(expires_at, (int, float)):
-            return expires_at - time.time() > 300
+        expirations = []
+        if isinstance(expires_at, (int, float)) and not isinstance(expires_at, bool):
+            expirations.append(expires_at)
         try:
             expiration = self.decodeCachedToken(access_token).get('exp')
-            return expiration - time.time() > 300
+            if isinstance(expiration, (int, float)):
+                expirations.append(expiration)
         except (jwt.InvalidTokenError, TypeError, ValueError, AttributeError):
+            pass
+        if not expirations:
             return False
+        return min(expirations) - time.time() > 30
 
     def _requestOidcConfiguration(self):
+        cached = getattr(self, '_oidc_configuration', None)
+        if cached is not None:
+            return cached
         configuration_headers = dict(__OIDC_CLIENT_HINT_HEADERS__)
         configuration_headers.update({
             'Accept': 'application/json',
-            'Accept-Language': __OIDC_ACCEPT_LANGUAGE__,
+            'Accept-Language': getattr(self, 'accept_language', __OIDC_ACCEPT_LANGUAGE__),
             'Origin': 'https://account.formula1.com',
             'Referer': 'https://account.formula1.com/',
             'Sec-Fetch-Dest': 'empty',
@@ -380,9 +473,10 @@ class AccountManager:
         })
         response = self.session.get(
             __OIDC_CONFIGURATION_URL__,
-            headers=configuration_headers
+            headers=configuration_headers,
+            timeout=__REQUEST_TIMEOUT__, allow_redirects=False
         )
-        if not response.ok:
+        if response.status_code != 200:
             raise ValueError('Unable to retrieve the F1 TV login configuration.')
         try:
             config = response.json()
@@ -400,9 +494,10 @@ class AccountManager:
             token_target.password is not None
         ):
             raise ValueError('F1 TV returned an invalid token endpoint.')
-        return config, token_endpoint
+        self._oidc_configuration = (config, token_endpoint)
+        return self._oidc_configuration
 
-    def _acceptTokenResponse(self, token_data, previous_refresh_token=None):
+    def _acceptTokenResponse(self, token_data, previous_refresh_token=None, client_id=None):
         if not isinstance(token_data, dict):
             raise ValueError('F1 TV returned an invalid token response.')
         access_token = token_data.get('access_token')
@@ -413,17 +508,31 @@ class AccountManager:
         expires_in = token_data.get('expires_in', 3600)
         try:
             expires_in = int(expires_in)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            expires_in = 3600
+        if expires_in <= 0 or expires_in > 30 * 24 * 3600:
             expires_in = 3600
 
         self.access_token = access_token
         self.ascendon_token = ascendon_token
         self.refresh_token = refresh_token
-        self.session.headers['AscendonToken'] = ascendon_token
-        if refresh_token:
-            self._saveSessionTokens(access_token, refresh_token, expires_in)
-        self._cacheOidcToken(access_token)
-        self._requestEntitlementToken()
+        if client_id:
+            self.client_id = client_id
+        self.entitlement_token = None
+        self._saveSessionTokens(
+            access_token, refresh_token, expires_in,
+            client_id=getattr(self, 'client_id', None),
+            preserve_entitlement=False
+        )
+        try:
+            self._requestEntitlementToken()
+        except Exception:
+            # A fresh token without entitlement must not look like a
+            # valid session to the next getSession().
+            self.access_token = None
+            self.ascendon_token = None
+            self.entitlement_token = None
+            raise
 
     def _extractAscendonToken(self, access_token):
         try:
@@ -435,10 +544,10 @@ class AccountManager:
             raise ValueError('F1 TV access token did not include a subscription token.')
         return ascendon_token
 
-    def _requestRefreshToken(self, refresh_token, token_endpoint):
+    def _requestRefreshToken(self, refresh_token, token_endpoint, client_id=None):
         refresh_headers = {
             'Accept': 'application/json',
-            'Accept-Language': __OIDC_ACCEPT_LANGUAGE__,
+            'Accept-Language': getattr(self, 'accept_language', __OIDC_ACCEPT_LANGUAGE__),
             'Content-Type': 'application/x-www-form-urlencoded',
             'Origin': 'https://account.formula1.com',
             'Referer': 'https://account.formula1.com/',
@@ -448,109 +557,143 @@ class AccountManager:
             'sec-fetch-site': 'same-site'
         }
         refresh_headers.update(__OIDC_CLIENT_HINT_HEADERS__)
-        response = self.session.post(
-            token_endpoint,
-            data={
-                'grant_type': 'refresh_token',
-                'client_id': __OIDC_CLIENT_ID__,
-                'refresh_token': refresh_token
-            },
-            headers=refresh_headers
-        )
-        try:
-            token_data = response.json()
-        except ValueError:
-            raise ValueError(
-                'F1 TV returned an invalid refresh response (HTTP {}).'.format(
-                    response.status_code
-                )
+        candidates = []
+        for candidate in (client_id, getattr(self, 'client_id', None)):
+            if candidate and candidate not in candidates:
+                candidates.append(candidate)
+        if not candidates:
+            try:
+                candidates.append(self._requestDavinciConfiguration()[0])
+            except (ValueError, requests.exceptions.RequestException):
+                pass
+        if __OIDC_CLIENT_ID__ not in candidates:
+            candidates.append(__OIDC_CLIENT_ID__)
+
+        last_error = None
+        for index, candidate in enumerate(candidates):
+            response = self.session.post(
+                token_endpoint,
+                data={
+                    'grant_type': 'refresh_token',
+                    'client_id': candidate,
+                    'refresh_token': refresh_token
+                },
+                headers=refresh_headers,
+                timeout=__REQUEST_TIMEOUT__, allow_redirects=False
             )
-        if not isinstance(token_data, dict):
-            raise ValueError('F1 TV returned an invalid refresh response.')
-        if not response.ok:
-            error = token_data.get('error') if isinstance(token_data, dict) else None
-            description = token_data.get('error_description') if isinstance(token_data, dict) else None
-            if error == 'invalid_grant':
-                if getattr(self, 'username', None) and getattr(self, 'password', None):
-                    self._requestPasswordSession()
-                    return
-                raise ValueError(
-                    'F1 TV rejected the saved refresh token. Replace it in add-on settings '
-                    'or session.json, then sign in again.'
+            try:
+                token_data = response.json()
+            except ValueError:
+                token_data = None
+            if not isinstance(token_data, dict):
+                # Redirect/HTML/error page: not a usable refresh, but
+                # the direct sign-in fallback below may still work.
+                last_error = ValueError(
+                    'F1 TV returned an invalid refresh response (HTTP {}).'.format(
+                        response.status_code
+                    )
                 )
+                break
+            if response.status_code == 200:
+                self._acceptTokenResponse(token_data, refresh_token, client_id=candidate)
+                return
+            error = token_data.get('error')
+            description = token_data.get('error_description')
+            if error == 'invalid_client' and index + 1 < len(candidates):
+                continue
             detail = ': {}'.format(error) if error else ''
             if description:
-                detail += ' - {}'.format(description.replace('\n', ' ')[:200])
-            raise ValueError(
+                detail += ' - {}'.format(str(description).replace('\n', ' ')[:200])
+            last_error = ValueError(
                 'F1 TV session refresh failed (HTTP {}{}).'.format(
-                    response.status_code,
-                    detail
+                    response.status_code, detail
                 )
             )
-        self._acceptTokenResponse(token_data, refresh_token)
+            break
+        # Any provider rejection of the saved refresh token falls back to a
+        # fresh direct sign-in when credentials are configured, instead of
+        # bricking the session until the profile file is deleted by hand.
+        if getattr(self, 'username', None) and getattr(self, 'password', None):
+            self._requestPasswordSession()
+            return
+        raise last_error or ValueError('F1 TV session refresh failed.')
 
-    def refreshSession(self):
+    def refreshSession(self, force=False, adopt=True):
         """Refresh the current session after an API rejects its credentials."""
+        lock = getattr(self, '_session_lock', None)
+        if lock is None:
+            lock = self._session_lock = threading.RLock()
+        with lock:
+            with self._session_file_lock():
+                self._refresh_session_locked(force=force, adopt=adopt)
+
+    def _refresh_session_locked(self, force=False, adopt=True):
         if getattr(self, '_refreshing_session', False):
             return
+        if not force and time.time() - getattr(
+                self, '_last_refresh_at', 0) < 60 \
+                and getattr(self, 'access_token', None) \
+                and self._accessTokenIsFresh(self.access_token):
+            return
+        if force and adopt and getattr(
+                self, '_forced_refresh_token', None) \
+                and getattr(self, '_forced_refresh_token', None) == \
+                getattr(self, 'access_token', None) and \
+                time.time() - getattr(self, '_last_refresh_at', 0) < 60 \
+                and self._accessTokenIsFresh(self.access_token):
+            return  # queued 401: another thread already renewed
+        if time.time() - getattr(self, '_auth_failed_at', 0) < 60:
+            raise ValueError(
+                'F1 TV sign-in failed recently; waiting before retrying.')
         self._refreshing_session = True
         try:
             stored_session = self._loadSessionTokens()
+            if not self._storedSessionBelongsToUser(stored_session):
+                if stored_session.get('username'):
+                    raise ValueError(
+                        'F1 TV account changed; sign in again.')
+                stored_session = {}
+            stored_access = stored_session.get('access_token')
+            if adopt and stored_access and stored_access != getattr(
+                    self, 'access_token', None) and \
+                    self._accessTokenIsFresh(stored_access):
+                # Another instance (service/plugin) already renewed:
+                # adopt its session instead of replaying our old
+                # refresh token.
+                if self._tryStoredAccessToken(
+                        stored_access,
+                        stored_session.get('expires_at'),
+                        stored_session):
+                    self.refresh_token = stored_session.get(
+                        'refresh_token') or getattr(
+                            self, 'refresh_token', None)
+                    self.client_id = stored_session.get(
+                        'client_id') or getattr(self, 'client_id', None)
+                    return
             refresh_token = (
-                getattr(self, 'refresh_token', None) or
                 stored_session.get('refresh_token') or
-                self._configuredRefreshToken()
+                getattr(self, 'refresh_token', None)
             )
             if refresh_token:
                 _, token_endpoint = self._requestOidcConfiguration()
-                self._requestRefreshToken(refresh_token, token_endpoint)
+                self._requestRefreshToken(
+                    refresh_token, token_endpoint,
+                    client_id=stored_session.get('client_id')
+                )
             elif getattr(self, 'username', None) and getattr(self, 'password', None):
                 self._requestPasswordSession()
             else:
-                self.__requestSessionToken()
+                raise ValueError(
+                    'Enter an F1 TV e-mail and password in add-on settings.')
+        except Exception:
+            self._auth_failed_at = time.time()
+            raise
         finally:
             self._refreshing_session = False
-
-    def exteractSessionData(self):
-        config_response = self.session.get('https://f1tv.formula1.com/config')
-        if config_response.ok:
-            try:
-                config = config_response.json()
-                authentication = config.get('authentication', {})
-                apikey = authentication.get('apiKey')
-                system_id = authentication.get('systemID')
-                distribution_channel = authentication.get('distributionChannel')
-                device_type = authentication.get('deviceType')
-                if apikey:
-                    self.auth_headers['apikey'] = apikey
-                if system_id:
-                    self.auth_headers['cd-systemid'] = system_id
-                if distribution_channel:
-                    self.auth_headers['cd-distributionchannel'] = distribution_channel
-                if device_type is not None:
-                    self.auth_headers['cd-devicetype'] = str(device_type)
-                if apikey and system_id:
-                    return apikey, system_id
-            except (ValueError, TypeError, KeyError):
-                pass
-
-        env_url = 'https://static.formula1.com/account/2.0.51/config/env.config.json'
-        env_response = self.session.get(env_url)
-        if env_response.ok:
-            try:
-                env = env_response.json()
-                apikey = env.get('channelId')
-                system_id = env.get('CD-SystemId') or env.get('systemId')
-                if apikey:
-                    self.auth_headers['apikey'] = apikey
-                if system_id:
-                    self.auth_headers['cd-systemid'] = system_id
-                if apikey and system_id:
-                    return apikey, system_id
-            except (ValueError, TypeError, KeyError):
-                pass
-
-        return self.auth_headers.get('apikey', ''), self.auth_headers.get('cd-systemid', '')
+            self._last_refresh_at = time.time()
+            if force:
+                self._forced_refresh_token = getattr(
+                    self, 'access_token', None)
 
     def _raiseLoginFailure(self, step, response=None):
         status = ''
@@ -578,148 +721,6 @@ class AccountManager:
             )
         )
 
-    def __requestSessionToken(self):
-        verifier_bytes = secrets.token_bytes(64)
-        code_verifier = base64.urlsafe_b64encode(verifier_bytes).decode('ascii').rstrip('=')
-        code_challenge = base64.urlsafe_b64encode(
-            hashlib.sha256(code_verifier.encode('ascii')).digest()
-        ).decode('ascii').rstrip('=')
-        state = uuid.uuid4().hex
-        nonce = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode('ascii').rstrip('=')
-
-        oidc_config, token_endpoint = self._requestOidcConfiguration()
-        authorize_endpoint = oidc_config.get('authorization_endpoint')
-        if not authorize_endpoint or not token_endpoint:
-            raise ValueError('Account login configuration is incomplete.')
-        authorize_target = urlparse(authorize_endpoint)
-        if (
-            authorize_target.scheme != 'https' or
-            authorize_target.hostname != 'id.formula1.com' or
-            authorize_target.username is not None or
-            authorize_target.password is not None
-        ):
-            raise ValueError('F1 TV returned an invalid authorization endpoint.')
-
-        authorize_params = {
-            'client_id': __OIDC_CLIENT_ID__,
-            'redirect_uri': __OIDC_REDIRECT_URI__,
-            'response_type': 'code',
-            'scope': __OIDC_SCOPE__,
-            'state': state,
-            'nonce': nonce,
-            'code_challenge': code_challenge,
-            'code_challenge_method': 'S256',
-            'acr_values': __OIDC_ACR_VALUES__,
-            'journey': 'login',
-            'ch': 'TVWB',
-            'language': __OIDC_LANGUAGE__
-        }
-        authorize_url = '{}?{}'.format(authorize_endpoint, urlencode(authorize_params))
-        addon = xbmcaddon.Addon()
-        dialog = xbmcgui.Dialog()
-        dialog.ok(
-            addon.getLocalizedString(40008),
-            addon.getLocalizedString(40009)
-        )
-        if not webbrowser.open(authorize_url, new=2):
-            raise ValueError('Unable to open the system browser for F1 TV sign-in.')
-
-        callback_url = dialog.input(addon.getLocalizedString(40010))
-        if not callback_url:
-            raise ValueError('F1 TV browser sign-in was cancelled before returning to Kodi.')
-        callback = urlparse(callback_url.strip())
-        if (
-            callback.scheme != 'https' or
-            callback.hostname != 'account.formula1.com' or
-            callback.username is not None or
-            callback.password is not None
-        ):
-            raise ValueError('F1 TV returned an invalid browser callback URL.')
-
-        callback_params = parse_qs(callback.query)
-        fragment = callback.fragment
-        if '?' in fragment:
-            fragment = fragment.split('?', 1)[1]
-        else:
-            fragment = fragment.lstrip('/?')
-        fragment_params = parse_qs(fragment)
-        for key in ('code', 'state', 'error'):
-            if not callback_params.get(key) and fragment_params.get(key):
-                callback_params[key] = fragment_params[key]
-
-        oauth_error = callback_params.get('error', [None])[0]
-        if oauth_error:
-            safe_error = (
-                oauth_error
-                if re.fullmatch(r'[A-Za-z0-9_.-]{1,80}', oauth_error)
-                else 'unknown_error'
-            )
-            raise ValueError('F1 TV browser sign-in was rejected ({})'.format(safe_error))
-
-        authorization_code = callback_params.get('code', [None])[0]
-        callback_state = callback_params.get('state', [None])[0]
-        if not authorization_code or callback_state != state:
-            raise ValueError(
-                'F1 TV browser callback is missing a valid authorization code or state.'
-            )
-
-        token_headers = {
-            'Accept': 'application/json',
-            'Accept-Language': __OIDC_ACCEPT_LANGUAGE__,
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'Origin': 'https://account.formula1.com',
-            'Referer': 'https://account.formula1.com/',
-            'User-Agent': __OIDC_USER_AGENT__,
-            'sec-fetch-dest': 'empty',
-            'sec-fetch-mode': 'cors',
-            'sec-fetch-site': 'same-site'
-        }
-        token_headers.update(__OIDC_CLIENT_HINT_HEADERS__)
-        token_response = self.session.post(
-            token_endpoint,
-            data={
-                'grant_type': 'authorization_code',
-                'client_id': __OIDC_CLIENT_ID__,
-                'code': authorization_code,
-                'redirect_uri': __OIDC_REDIRECT_URI__,
-                'code_verifier': code_verifier
-            },
-            headers=token_headers
-        )
-        if not token_response.ok:
-            self._raiseLoginFailure(
-                'exchanging the browser authorization code',
-                token_response
-            )
-        try:
-            token_data = token_response.json()
-        except ValueError:
-            self._raiseLoginFailure('reading the token response', token_response)
-        self._acceptTokenResponse(token_data, getattr(self, 'refresh_token', None))
-        webbrowser.open('https://f1tv.formula1.com/', new=0)
-
-    def _cacheOidcToken(self, access_token):
-        try:
-            store = Store("app://tokens/oidc/{username}".format(username=self.username))
-            store.clear()
-            store.append(access_token)
-        except (OSError, IOError, ValueError, TypeError):
-            pass
-
-    def _loadCachedOidcToken(self):
-        try:
-            store = Store("app://tokens/oidc/{username}".format(username=self.username))
-            tokens = store.retrieve()
-            if tokens:
-                for token in tokens:
-                    payload = self.decodeCachedToken(token)
-                    expiration = datetime.fromtimestamp(payload['exp'])
-                    if expiration - datetime.now() > timedelta(minutes=60):
-                        return token
-        except (OSError, IOError, ValueError, TypeError, KeyError):
-            pass
-        return None
-
     def _requestEntitlementToken(self):
         if not getattr(self, 'ascendon_token', None):
             if not getattr(self, 'access_token', None):
@@ -733,13 +734,19 @@ class AccountManager:
             'Accept': 'application/json'
         }
         response = self.session.get(
-            'https://f1tv.formula1.com/2.0/R/POR/WEB_DASH/ALL/USER/ENTITLEMENT',
-            headers=entitlement_headers
+            'https://f1tv.formula1.com/2.0/R/{}/WEB_DASH/ALL/USER/ENTITLEMENT'.format(
+                getattr(self, 'language_segment', 'POR')
+            ),
+            headers=entitlement_headers,
+            timeout=__REQUEST_TIMEOUT__, allow_redirects=False
         )
         if response.status_code == 401 and not getattr(self, '_refreshing_session', False):
             self.refreshSession()
+            if not getattr(self, 'entitlement_token', None):
+                raise ValueError(
+                    'F1 TV entitlement unavailable after session refresh.')
             return
-        if not response.ok:
+        if response.status_code != 200:
             try:
                 error_data = response.json()
             except ValueError:
@@ -768,68 +775,168 @@ class AccountManager:
             raise ValueError('F1 TV entitlement response is incomplete.')
         try:
             entitlement_payload = self.decodeCachedToken(entitlement_token)
-            subscription_status = entitlement_payload.get('SubscriptionStatus')
-            if subscription_status is not None and subscription_status.lower() != 'active':
-                raise ValueError('Subscription is not active.')
-        except (jwt.InvalidTokenError, KeyError, AttributeError, TypeError, ValueError):
-            if 'SubscriptionStatus' in locals():
-                raise
+        except (jwt.InvalidTokenError, TypeError, ValueError, AttributeError):
+            raise ValueError('F1 TV returned an invalid entitlement token.')
+        if not isinstance(entitlement_payload, dict):
+            raise ValueError('F1 TV returned an invalid entitlement token.')
+        subscription_status = entitlement_payload.get('SubscriptionStatus')
+        if subscription_status is not None and (
+            not isinstance(subscription_status, str) or
+            subscription_status.lower() != 'active'
+        ):
+            raise ValueError('Subscription is not active.')
 
         self.entitlement_token = entitlement_token
-        self.session.headers['AscendonToken'] = self.ascendon_token
-        self.session.headers['EntitlementToken'] = entitlement_token
-        self.session.headers['SessionId'] = self.session_id
+        expiry = entitlement_payload.get('exp')
+        self._entitlement_expires_at = expiry if isinstance(
+            expiry, (int, float)) and not isinstance(expiry, bool) \
+            else time.time() + 1800
+        self._saveEntitlementToken(entitlement_token, entitlement_payload)
+
+    def _saveEntitlementToken(self, entitlement_token, payload=None):
+        with self._session_file_lock():
+            self._saveEntitlementTokenLocked(entitlement_token, payload)
+
+    def _saveEntitlementTokenLocked(self, entitlement_token, payload=None):
+        try:
+            path = self._sessionFilePath()
+            if not os.path.isfile(path):
+                return
+            with open(path, 'r', encoding='utf-8') as session_file:
+                session_data = json.load(session_file)
+            if not isinstance(session_data, dict):
+                return
+            current_user = (getattr(self, 'username', '') or '').strip().lower()
+            if current_user and session_data.get('username') != current_user:
+                return
+            if session_data.get('access_token') != getattr(self, 'access_token', None):
+                # A newer session was saved meanwhile; do not resurrect it.
+                return
+            expires_at = None
+            if isinstance(payload, dict) and isinstance(payload.get('exp'), (int, float)) and not isinstance(payload.get('exp'), bool):
+                expires_at = payload['exp']
+            session_data['entitlement_token'] = entitlement_token
+            session_data['entitlement_expires_at'] = expires_at or (time.time() + 1800)
+            temporary_path = '{}.{}.{}.tmp'.format(path, os.getpid(), uuid.uuid4().hex)
+            with open(temporary_path, 'w', encoding='utf-8') as session_file:
+                json.dump(session_data, session_file)
+            try:
+                os.chmod(temporary_path, 0o600)
+            except OSError:
+                pass
+            os.replace(temporary_path, path)
+        except (OSError, IOError, ValueError, TypeError):
+            pass
+
+    def _tryStoredAccessToken(self, access_token, expires_at, stored_session=None):
+        if not access_token or not self._accessTokenIsFresh(access_token, expires_at):
+            return False
+        try:
+            ascendon_token = self._extractAscendonToken(access_token)
+        except ValueError:
+            return False
+        self.access_token = access_token
+        self.ascendon_token = ascendon_token
+        if isinstance(stored_session, dict):
+            cached_entitlement = stored_session.get('entitlement_token')
+            cached_expiry = stored_session.get('entitlement_expires_at')
+            if cached_entitlement and isinstance(cached_expiry, (int, float)) \
+                    and not isinstance(cached_expiry, bool) \
+                    and cached_expiry - time.time() > 0:
+                self._entitlement_expires_at = cached_expiry
+                self.entitlement_token = cached_entitlement
+                return True
+        try:
+            self._requestEntitlementToken()
+        except Exception:
+            self.access_token = None
+            self.ascendon_token = None
+            self.entitlement_token = None
+            return False
+        return True
 
     def __createSession__(self):
-        stored_session = self._loadSessionTokens()
-        refresh_token = stored_session.get('refresh_token') or self._configuredRefreshToken()
-        if refresh_token:
-            access_token = stored_session.get('access_token')
-            expires_at = stored_session.get('expires_at')
-            self.refresh_token = refresh_token
-            if access_token and self._accessTokenIsFresh(access_token, expires_at):
-                self.access_token = access_token
-                try:
-                    self.ascendon_token = self._extractAscendonToken(access_token)
-                except ValueError:
-                    self.ascendon_token = access_token
-                self._requestEntitlementToken()
-                return
+        if time.time() - getattr(self, '_auth_failed_at', 0) < 60:
+            raise ValueError(
+                'F1 TV sign-in failed recently; waiting before retrying.')
+        try:
+            with self._session_file_lock():
+                self._create_session()
+        except Exception:
+            self._auth_failed_at = time.time()
+            raise
 
-            _, token_endpoint = self._requestOidcConfiguration()
-            self._requestRefreshToken(refresh_token, token_endpoint)
+    def _create_session(self):
+        if getattr(self, '_force_password_login', False):
+            self._requestPasswordSession()
+            self._force_password_login = False
+            return
+        stored_session = self._loadSessionTokens()
+        fingerprint = stored_session.get('password_fingerprint')
+        if fingerprint and self._password_fingerprint() \
+                and fingerprint != self._password_fingerprint():
+            # Password changed in settings since this session was
+            # saved (possibly before a Kodi restart): validate it.
+            self._requestPasswordSession()
+            return
+        belongs_to_user = self._storedSessionBelongsToUser(stored_session)
+        if not belongs_to_user:
+            # Account changed in settings (or legacy unbound file): never
+            # reuse the previous account's tokens; sign in with the
+            # configured credentials.
+            if getattr(self, 'username', None) and getattr(self, 'password', None):
+                self._requestPasswordSession()
+                return
+            stored_session = {}
+
+        if stored_session.get('client_id'):
+            self.client_id = stored_session['client_id']
+        refresh_token = stored_session.get('refresh_token')
+        if refresh_token:
+            self.refresh_token = refresh_token
+            if self._tryStoredAccessToken(
+                stored_session.get('access_token'), stored_session.get('expires_at'),
+                stored_session
+            ):
+                return
+            try:
+                _, token_endpoint = self._requestOidcConfiguration()
+            except Exception:
+                if getattr(self, 'username', None) \
+                        and getattr(self, 'password', None):
+                    self._requestPasswordSession()
+                    return
+                raise
+            self._requestRefreshToken(
+                refresh_token, token_endpoint,
+                client_id=stored_session.get('client_id')
+            )
             return
 
-        direct_token = stored_session.get('access_token')
-        direct_expires_at = stored_session.get('expires_at')
-        if direct_token and self._accessTokenIsFresh(direct_token, direct_expires_at):
-            self.access_token = direct_token
-            try:
-                self.ascendon_token = self._extractAscendonToken(direct_token)
-            except ValueError:
-                self.ascendon_token = direct_token
-            self._requestEntitlementToken()
+        if self._tryStoredAccessToken(
+            stored_session.get('access_token'), stored_session.get('expires_at'),
+            stored_session
+        ):
             return
 
         if getattr(self, 'username', None) and getattr(self, 'password', None):
             self._requestPasswordSession()
             return
 
-        cached_token = self._loadCachedOidcToken()
-        if cached_token:
-            self.access_token = cached_token
-            self._requestEntitlementToken()
+        raise ValueError('Enter an F1 TV e-mail and password in add-on settings.')
 
     def __init__(self):
-
-        self.auth_headers = {"CD-Language": "de-DE",
-                             "Content-Type": "application/json"}
+        self.username = ''
+        self.password = ''
+        self.client_id = None
+        self.language_segment = 'POR'
+        self.accept_language = __OIDC_ACCEPT_LANGUAGE__
         self.session = requests.session()
         self.session.headers.update({
-            'Accept-Language': __OIDC_ACCEPT_LANGUAGE__,
+            'Accept-Language': getattr(self, 'accept_language', __OIDC_ACCEPT_LANGUAGE__),
             'User-Agent': __OIDC_USER_AGENT__
         })
-        self.session_token = None
+        self._session_lock = threading.RLock()
         self.access_token = None
         self.ascendon_token = None
         self.refresh_token = None
@@ -837,19 +944,55 @@ class AccountManager:
         self.session_id = 'WEB-{0}'.format(uuid.uuid4())
 
     def getSession(self):
+        if getattr(self, '_force_password_login', False):
+            lock = getattr(self, '_session_lock', None)
+            if lock is None:
+                lock = self._session_lock = threading.RLock()
+            with lock:
+                self.__createSession__()
+            return self.session
         if self.access_token is None:
-            self.__createSession__()
+            lock = getattr(self, '_session_lock', None)
+            if lock is None:
+                lock = self._session_lock = threading.RLock()
+            with lock:
+                if self.access_token is None:
+                    self.__createSession__()
         elif not self._accessTokenIsFresh(self.access_token):
             self.refreshSession()
 
         return self.session
 
-    def setSessionData(self, apikey, system_id):
-        self.auth_headers['apikey'] = apikey
-        self.auth_headers['cd-systemid'] = system_id
-        self.auth_headers['User-Agent'] = "RaceControl"
-
     def login(self, username, password):
-        self.username = username
-        self.password = password
-        return self.getSession()
+        # Whole login under the session lock: a concurrent account
+        # switch must not label one account's tokens with another's
+        # username in the saved session file.
+        lock = getattr(self, '_session_lock', None)
+        if lock is None:
+            lock = self._session_lock = threading.RLock()
+        username = (username or '').strip()
+        with lock:
+            if getattr(self, 'username', None) not in (None, username):
+                try:
+                    self.session.cookies.clear()
+                except Exception:
+                    pass
+                self.session_id = 'WEB-{}'.format(uuid.uuid4())
+            if getattr(self, 'username', None) not in (None, username) \
+                    or getattr(self, 'password', None) not in (None, '', password):
+                self._auth_failed_at = 0
+            if getattr(self, 'password', None) not in (None, '', password) \
+                    and (getattr(self, 'username', '') or '').lower() == username.lower():
+                # Password changed for the same account: the saved token
+                # must not silently validate the new password.
+                self._force_password_login = True
+            if (getattr(self, 'username', None) not in (None, username)
+                    or getattr(self, 'password', None) not in (None, password)):
+                self.access_token = None
+                self.ascendon_token = None
+                self.refresh_token = None
+                self.entitlement_token = None
+                self._entitlement_expires_at = None
+            self.username = username
+            self.password = password
+            return self.getSession()

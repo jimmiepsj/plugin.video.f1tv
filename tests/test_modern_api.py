@@ -16,12 +16,15 @@ sys.path.insert(0, PARSER_DIR)
 xbmc = types.ModuleType('xbmc')
 xbmc.LOGERROR = 40
 xbmc.LOGWARNING = 30
+xbmc.LOGINFO = 20
+xbmc.LOGDEBUG = 10
 xbmc.sleep = lambda milliseconds: None
 xbmc.logs = []
 xbmc.log = lambda message, level: xbmc.logs.append((message, level))
 
 xmbcplugin = types.ModuleType('xbmcplugin')
 xmbcplugin.SORT_METHOD_UNSORTED = 0
+xmbcplugin.addDirectoryItems = lambda handle, items, total: None
 xmbcplugin.LOGDEBUG = 10
 sys.modules['xbmcplugin'] = xmbcplugin
 
@@ -45,8 +48,8 @@ class DialogStub:
     def ok(self, heading, message):
         self.messages.append((heading, message))
 
-    def input(self, heading):
-        self.messages.append(('input', heading))
+    def input(self, heading, **kwargs):
+        self.messages.append(('input', heading, kwargs))
         return self.input_value
 
 xbmcgui.Dialog = DialogStub
@@ -69,7 +72,7 @@ sys.modules['xbmcaddon'] = xbmcaddon
 
 requests = types.ModuleType('requests')
 requests.session = lambda: types.SimpleNamespace(headers={})
-requests.exceptions = types.SimpleNamespace(ConnectionError=ConnectionError)
+requests.exceptions = types.SimpleNamespace(ConnectionError=ConnectionError, RequestException=Exception)
 sys.modules['requests'] = requests
 
 pyjwt = types.ModuleType('pyjwt')
@@ -85,6 +88,14 @@ sys.modules['AccountManager'] = account_manager
 from F1TV_Minimal_API import F1TV_API, find_manifest_url
 import F1TV_Minimal_API as api_module
 from resources.lib.F1TVParser.AccountManager import AccountManager
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cache(tmp_path, monkeypatch):
+    # The cache stub profile is /tmp for every test; point each test at
+    # its own directory so parsed menus/searches cannot leak between them.
+    import resources.lib.kodicache as kodicache
+    monkeypatch.setattr(kodicache, '_profile_path', lambda: str(tmp_path))
 
 
 def test_find_manifest_url_nested_mpd():
@@ -165,7 +176,7 @@ def test_adaptive_playback_omits_deprecated_properties(monkeypatch):
     plugin = importlib.import_module('resources.lib.plugin')
 
     class ListItem:
-        def __init__(self, path=None):
+        def __init__(self, path=None, **kwargs):
             self.path = path
             self.properties = {}
 
@@ -181,7 +192,7 @@ def test_adaptive_playback_omits_deprecated_properties(monkeypatch):
 
     plugin.playAdaptiveStream('https://example.invalid/live.m3u8', 'hls')
 
-    assert items[0].properties['inputstream'] == 'inputstream.adaptive'
+    assert items[0].properties['inputstream'] == 'inputstream.adaptive'  # ISA opens HLS fast; native probing took ~6.5s
     assert 'inputstreamaddon' not in items[0].properties
     assert 'inputstream.adaptive.manifest_type' not in items[0].properties
 
@@ -203,18 +214,6 @@ def test_modern_manifest_extracts_hls_feed_from_playback_response():
         'hls',
         'entitlement-token'
     )
-
-
-def test_live_event_connection_failure_keeps_home_menu_available():
-    api = F1TV_API.__new__(F1TV_API)
-
-    def fail_live_event_lookup(endpoint):
-        raise ConnectionError('DNS unavailable')
-
-    api.callAPI = fail_live_event_lookup
-
-    assert api.getLiveEvent() is None
-    assert 'opening the home menu without the live event' in xbmc.logs[-1][0]
 
 
 def test_home_rails_follow_menu_page_and_extract_cards():
@@ -255,8 +254,8 @@ def test_home_rails_follow_menu_page_and_extract_cards():
         }
     }
 
-    def call_api(endpoint, api_ver):
-        calls.append((endpoint, api_ver))
+    def call_api(endpoint, **kwargs):
+        calls.append((endpoint, 1))
         return responses[endpoint]
 
     api.callAPI = call_api
@@ -309,7 +308,7 @@ def test_2026_season_page_uses_heading_for_untitled_event_grid():
             }]
         }
     ]
-    api.callAPI = lambda endpoint, api_ver: {
+    api.callAPI = lambda endpoint, **kwargs: {
         'resultObj': {
             'containers': [
                 {
@@ -348,7 +347,14 @@ def test_2026_season_page_uses_heading_for_untitled_event_grid():
         {
             'id': '12343_4145',
             'title': '2026 FIA FORMULA ONE WORLD CHAMPIONSHIP ™',
-            'items': events
+            'items': [
+                {
+                    'id': event['id'],
+                    'metadata': event['metadata'],
+                    'actions': [{'uri': event['actions'][0]['uri']}],
+                }
+                for event in events
+            ]
         }
     ]
 
@@ -426,7 +432,7 @@ def test_home_rails_include_current_season_and_archive_menu_pages():
             }
         }
     }
-    api.callAPI = lambda endpoint, api_ver: responses[endpoint]
+    api.callAPI = lambda endpoint, **kwargs: responses[endpoint]
 
     rails = api.getHomeRails()
     assert rails == [
@@ -486,7 +492,7 @@ def test_home_rails_deduplicate_localized_sections_and_remove_f1tv_survey():
             'resultObj': {'containers': page_containers}
         }
     }
-    api.callAPI = lambda endpoint, api_ver: responses[endpoint]
+    api.callAPI = lambda endpoint, **kwargs: responses[endpoint]
 
     assert api.getHomeRails() == [
         {'id': '11', 'title': 'Documentaries', 'page_id': '11'},
@@ -520,8 +526,8 @@ def test_modern_search_extracts_direct_catalog_cards_for_spa_2009():
         }]
     }]
 
-    def call_api(endpoint, api_ver, params=None):
-        calls.append((endpoint, api_ver, params))
+    def call_api(endpoint, **kwargs):
+        calls.append((endpoint, 1, kwargs.get('params')))
         return {'resultObj': {'containers': cards}}
 
     api.callAPI = call_api
@@ -564,7 +570,7 @@ def test_modern_group_search_result_opens_its_catalog_page(monkeypatch):
     directory_items = []
 
     class ListItem:
-        def __init__(self, label):
+        def __init__(self, label, **kwargs):
             self.label = label
 
         def setArt(self, art):
@@ -581,10 +587,12 @@ def test_modern_group_search_result_opens_its_catalog_page(monkeypatch):
         addDirectoryItem=lambda handle, url, item, folder: directory_items.append(
             (url, item.label, folder)
         ),
+        addDirectoryItems=lambda handle, items, total: directory_items.extend(
+            (url, item.label, folder) for url, item, folder in items),
         setPluginCategory=lambda *args: None,
         setContent=lambda *args: None,
         addSortMethod=lambda *args: None,
-        endOfDirectory=lambda *args: None
+        endOfDirectory=lambda *args, **kwargs: None
     )
     monkeypatch.setattr(plugin, 'xbmcplugin', xbmcplugin_stub)
     monkeypatch.setattr(plugin.xbmcgui, 'ListItem', ListItem, raising=False)
@@ -630,7 +638,7 @@ def test_modern_page_rail_route_retains_source_page_id(monkeypatch):
     directory_items = []
 
     class ListItem:
-        def __init__(self, label):
+        def __init__(self, label, **kwargs):
             self.label = label
 
         def setInfo(self, info_type, info):
@@ -638,13 +646,15 @@ def test_modern_page_rail_route_retains_source_page_id(monkeypatch):
 
     xbmcplugin_stub = types.ModuleType('xbmcplugin')
     xbmcplugin_stub.SORT_METHOD_UNSORTED = 0
+    xbmcplugin_stub.addDirectoryItems = lambda handle, items, total: directory_items.extend(
+        (url, item.label, folder) for url, item, folder in items)
     xbmcplugin_stub.addDirectoryItem = lambda handle, url, item, folder: directory_items.append(
         (url, item.label, folder)
     )
     xbmcplugin_stub.setPluginCategory = lambda *args: None
     xbmcplugin_stub.setContent = lambda *args: None
     xbmcplugin_stub.addSortMethod = lambda *args: None
-    xbmcplugin_stub.endOfDirectory = lambda *args: None
+    xbmcplugin_stub.endOfDirectory = lambda *args, **kwargs: None
     monkeypatch.setitem(sys.modules, 'xbmcplugin', xbmcplugin_stub)
     monkeypatch.setattr(xbmcgui, 'ListItem', ListItem, raising=False)
     monkeypatch.setattr(sys, 'argv', ['plugin://plugin.video.f1tv/', '1', ''])
@@ -704,7 +714,7 @@ def test_modern_page_rail_route_retains_source_page_id(monkeypatch):
         route['rail_id'][0],
         route['rail_title'][0]
     )
-    assert page_requests == ['12343']
+    assert page_requests == [None]  # home rails first, no extra page fetch
     assert [
         (label, parse_qs(urlparse(url).query)['page_id'][0], is_folder)
         for url, label, is_folder in directory_items[1:]
@@ -748,7 +758,7 @@ def test_current_season_page_lists_events_directly_and_omits_post_race(monkeypat
     directory_items = []
 
     class ListItem:
-        def __init__(self, label):
+        def __init__(self, label, **kwargs):
             self.label = label
 
         def setArt(self, art):
@@ -762,13 +772,17 @@ def test_current_season_page_lists_events_directly_and_omits_post_race(monkeypat
 
     xbmcplugin_stub = types.ModuleType('xbmcplugin')
     xbmcplugin_stub.SORT_METHOD_UNSORTED = 0
+    xbmcplugin_stub.addDirectoryItems = lambda handle, items, total: directory_items.extend(
+        (url, item.label, folder) for url, item, folder in items)
     xbmcplugin_stub.addDirectoryItem = lambda handle, url, item, folder: directory_items.append(
         (url, item.label, folder)
     )
+    xbmcplugin_stub.addDirectoryItems = lambda handle, items, total: directory_items.extend(
+        (url, item.label, folder) for url, item, folder in items)
     xbmcplugin_stub.setPluginCategory = lambda *args: None
     xbmcplugin_stub.setContent = lambda *args: None
     xbmcplugin_stub.addSortMethod = lambda *args: None
-    xbmcplugin_stub.endOfDirectory = lambda *args: None
+    xbmcplugin_stub.endOfDirectory = lambda *args, **kwargs: None
     monkeypatch.setitem(sys.modules, 'xbmcplugin', xbmcplugin_stub)
     monkeypatch.setattr(xbmcgui, 'ListItem', ListItem, raising=False)
     monkeypatch.setattr(sys, 'argv', ['plugin://plugin.video.f1tv/', '1', ''])
@@ -828,9 +842,7 @@ def test_run_uses_configured_credentials(monkeypatch):
     class Addon:
         settings = {
             'username': 'user@example.invalid',
-            'password': 'test-password',
-            'apikey': '',
-            'system_id': ''
+            'password': 'test-password'
         }
 
         def getSetting(self, key):
@@ -842,12 +854,6 @@ def test_run_uses_configured_credentials(monkeypatch):
 
     addon = Addon()
     manager = types.SimpleNamespace(
-        account_manager=types.SimpleNamespace(
-            exteractSessionData=lambda: (
-                events.append('fetch_config') or ('api-key', 'system-id')
-            ),
-            setSessionData=lambda *args: events.append('set_session_data')
-        ),
         setLanguage=lambda language: events.append('set_language'),
         login=lambda username, password: (
             events.append(('login', username, password))
@@ -873,7 +879,6 @@ def test_run_uses_configured_credentials(monkeypatch):
 
     assert events == [
         'set_language',
-        'fetch_config',
         ('login', 'user@example.invalid', 'test-password'),
         'router'
     ]
@@ -890,8 +895,8 @@ def test_modern_search_uses_f1tv_query_endpoint_and_extracts_video_cards():
         }
     }
 
-    def call_api(endpoint, api_ver, params):
-        calls.append((endpoint, api_ver, params))
+    def call_api(endpoint, **kwargs):
+        calls.append((endpoint, 1, kwargs.get('params')))
         return {
             'resultObj': {
                 'containers': [{
@@ -942,9 +947,13 @@ def test_modern_endpoints_build_valid_f1tv_urls(monkeypatch):
         def __init__(self):
             self.headers = {}
             self.urls = []
+            self.request_headers = []
+            self.timeouts = []
 
-        def get(self, url, params=None, data=None, headers=None):
+        def get(self, url, params=None, data=None, headers=None, timeout=None, **kwargs):
             self.urls.append(url)
+            self.request_headers.append(headers or {})
+            self.timeouts.append(timeout)
             return Response()
 
     session = Session()
@@ -957,15 +966,18 @@ def test_modern_endpoints_build_valid_f1tv_urls(monkeypatch):
         api_module.__TV_API_ENDPOINTS__['dash_feature_steering'],
         api_module.__TV_API_ENDPOINTS__['hls_play']
     ):
-        api.callAPI(endpoint, api_ver=1)
+        api.callAPI(endpoint)
 
     assert session.urls == [
         'https://f1tv.formula1.com/4.0/R/POR/WEB_DASH/ALL/CONTENT/VIDEO/123/PRO/2',
         'https://f1tv.formula1.com/3.0/R/POR/WEB_DASH/ALL/FEATURESTEERING/PRO/2',
         'https://f1tv.formula1.com/3.0/R/POR/WEB_HLS/ALL/CONTENT/PLAY'
     ]
-    assert session.headers['User-Agent'].endswith('Edg/158.0.0.0')
-    assert session.headers['X-F1-Device-Info'].startswith('device=web;screen=browser;')
+    assert session.request_headers[-1]['User-Agent'].endswith('Edg/158.0.0.0')
+    assert session.request_headers[-1]['X-F1-Device-Info'].startswith('device=web;screen=browser;')
+    assert all(timeout for timeout in session.timeouts)
+    # Auth/modern headers are per-request, never parked on the session.
+    assert session.headers == {}
 
 
 def test_modern_api_logs_http_errors_without_exposing_response_body(monkeypatch):
@@ -987,7 +999,7 @@ def test_modern_api_logs_http_errors_without_exposing_response_body(monkeypatch)
     class Session:
         headers = {}
 
-        def get(self, url, params=None, data=None, headers=None):
+        def get(self, url, params=None, data=None, headers=None, timeout=None, **kwargs):
             return Response()
 
     api = F1TV_API.__new__(F1TV_API)
@@ -995,7 +1007,7 @@ def test_modern_api_logs_http_errors_without_exposing_response_body(monkeypatch)
     monkeypatch.setattr(api_module, 'Cache', CacheStub)
     xbmc.logs[:] = []
 
-    assert api.callAPI('/3.0/R/POR/WEB_HLS/ALL/CONTENT/PLAY', api_ver=1) is None
+    assert api.callAPI('/3.0/R/POR/WEB_HLS/ALL/CONTENT/PLAY') is None
     assert 'HTTP 403' in xbmc.logs[-1][0]
     assert 'private response detail' not in xbmc.logs[-1][0]
 
@@ -1033,7 +1045,7 @@ def test_api_refreshes_once_and_retries_after_http_401(monkeypatch):
             ]
             self.calls = 0
 
-        def get(self, url, params=None, data=None, headers=None):
+        def get(self, url, params=None, data=None, headers=None, timeout=None, **kwargs):
             self.calls += 1
             return self.responses.pop(0)
 
@@ -1047,7 +1059,7 @@ def test_api_refreshes_once_and_retries_after_http_401(monkeypatch):
     api.account_manager = account_manager
     monkeypatch.setattr(api_module, 'Cache', CacheStub)
 
-    result = api.callAPI('/2.0/R/POR/WEB_DASH/ALL/PAGE/395/PRO/2', api_ver=1)
+    result = api.callAPI('/2.0/R/POR/WEB_DASH/ALL/PAGE/395/PRO/2')
 
     assert result == {'resultObj': {'ok': True}}
     assert session.calls == 2
@@ -1079,7 +1091,7 @@ def test_api_does_not_retry_repeated_http_401(monkeypatch):
         def __init__(self):
             self.calls = 0
 
-        def get(self, url, params=None, data=None, headers=None):
+        def get(self, url, params=None, data=None, headers=None, timeout=None, **kwargs):
             self.calls += 1
             return Response()
 
@@ -1093,49 +1105,10 @@ def test_api_does_not_retry_repeated_http_401(monkeypatch):
     monkeypatch.setattr(api_module, 'Cache', CacheStub)
     xbmc.logs[:] = []
 
-    assert api.callAPI('/2.0/R/POR/WEB_DASH/ALL/PAGE/395/PRO/2', api_ver=1) is None
+    assert api.callAPI('/2.0/R/POR/WEB_DASH/ALL/PAGE/395/PRO/2') is None
     assert session.calls == 2
     assert refresh_calls == [True]
     assert 'HTTP 401' in xbmc.logs[-1][0]
-
-
-def test_post_api_refreshes_once_and_retries_after_http_401():
-    class Response:
-        def __init__(self, status_code, body):
-            self.status_code = status_code
-            self.ok = 200 <= status_code < 300
-            self.body = body
-
-        def json(self):
-            return self.body
-
-    class Session:
-        headers = {}
-
-        def __init__(self):
-            self.responses = [
-                Response(401, {}),
-                Response(200, {'resultObj': {'ok': True}})
-            ]
-            self.calls = 0
-
-        def post(self, url, params=None, data=None, headers=None):
-            self.calls += 1
-            return self.responses.pop(0)
-
-    session = Session()
-    refresh_calls = []
-    api = F1TV_API.__new__(F1TV_API)
-    api.account_manager = types.SimpleNamespace(
-        getSession=lambda: session,
-        refreshSession=lambda: refresh_calls.append(True)
-    )
-
-    result = api.callAPI('/api/viewings', method='POST', api_ver=1, data='{}')
-
-    assert result == {'resultObj': {'ok': True}}
-    assert session.calls == 2
-    assert refresh_calls == [True]
 
 
 class ResponseStub:
@@ -1154,121 +1127,13 @@ class SessionStub:
         self.responses = []
         self.calls = []
 
-    def post(self, url, data, headers):
+    def post(self, url, data=None, headers=None, **kwargs):
         self.calls.append((url, data, headers))
         return self.responses.pop(0)
 
-    def get(self, url, headers=None):
+    def get(self, url, headers=None, **kwargs):
         self.calls.append((url, None, headers))
         return self.responses.pop(0)
-
-
-def test_browser_login_completes_oauth_pkce_and_returns_home(monkeypatch):
-    import importlib
-
-    account_manager_module = importlib.import_module(
-        'resources.lib.F1TVParser.AccountManager'
-    )
-    manager = AccountManager.__new__(AccountManager)
-    manager.username = ''
-    manager.password = ''
-    manager.access_token = None
-    manager.decodeCachedToken = lambda token: {'subscriptionToken': 'test-ascendon-token'}
-    manager._requestOidcConfiguration = lambda: (
-        {'authorization_endpoint': 'https://id.formula1.com/as/authorize'},
-        'https://id.formula1.com/as/token'
-    )
-    manager._saveSessionTokens = lambda access, refresh, expires: None
-    manager._cacheOidcToken = lambda token: None
-    entitlement_calls = []
-    manager._requestEntitlementToken = lambda: entitlement_calls.append(True)
-    browser_calls = []
-    dialogs = []
-
-    def open_browser(url, new=0):
-        browser_calls.append((url, new))
-        return True
-
-    class LoginDialog:
-        def ok(self, heading, message):
-            dialogs.append((heading, message))
-
-        def input(self, heading):
-            query = parse_qs(urlparse(browser_calls[0][0]).query)
-            return (
-                'https://account.formula1.com/?code=one-time-code&state={}'
-                '#//login/'.format(query['state'][0])
-            )
-
-    class LoginSession:
-        def __init__(self):
-            self.headers = {}
-            self.calls = []
-
-        def post(self, url, data=None, headers=None):
-            self.calls.append((url, data, headers))
-            return ResponseStub(200, {
-                'access_token': 'access-token',
-                'expires_in': 3600
-            })
-
-    monkeypatch.setattr(account_manager_module.webbrowser, 'open', open_browser)
-    monkeypatch.setattr(account_manager_module.xbmcgui, 'Dialog', LoginDialog)
-    manager.session = LoginSession()
-    manager._AccountManager__requestSessionToken()
-
-    assert manager.access_token == 'access-token'
-    assert manager.session.headers['AscendonToken'] == 'test-ascendon-token'
-    authorize_url, new_tab = browser_calls[0]
-    authorize_params = parse_qs(urlparse(authorize_url).query)
-    assert new_tab == 2
-    assert authorize_params['client_id'] == ['df7c78a7-b07c-4ec9-9e0e-9da2149e939f']
-    assert authorize_params['scope'] == ['openid profile f1tv_groups email address']
-    assert len(manager.session.calls) == 1
-    token_call = manager.session.calls[0]
-    assert token_call[0] == 'https://id.formula1.com/as/token'
-    assert token_call[1]['grant_type'] == 'authorization_code'
-    assert token_call[1]['client_id'] == 'df7c78a7-b07c-4ec9-9e0e-9da2149e939f'
-    assert token_call[1]['code'] == 'one-time-code'
-    assert token_call[1]['redirect_uri'] == 'https://account.formula1.com/#//login/'
-    assert entitlement_calls == [True]
-    assert browser_calls[1] == ('https://f1tv.formula1.com/', 0)
-    assert dialogs
-
-
-def test_browser_login_rejects_callback_with_wrong_state(monkeypatch):
-    import importlib
-
-    account_manager_module = importlib.import_module(
-        'resources.lib.F1TVParser.AccountManager'
-    )
-    manager = AccountManager.__new__(AccountManager)
-    manager._requestOidcConfiguration = lambda: (
-        {'authorization_endpoint': 'https://id.formula1.com/as/authorize'},
-        'https://id.formula1.com/as/token'
-    )
-    post_calls = []
-    manager.session = types.SimpleNamespace(
-        post=lambda *args, **kwargs: post_calls.append((args, kwargs))
-    )
-    monkeypatch.setattr(account_manager_module.webbrowser, 'open', lambda *args, **kwargs: True)
-
-    class InvalidCallbackDialog:
-        def ok(self, heading, message):
-            pass
-
-        def input(self, heading):
-            return 'https://account.formula1.com/?code=one-time-code&state=incorrect'
-
-    monkeypatch.setattr(
-        account_manager_module.xbmcgui,
-        'Dialog',
-        InvalidCallbackDialog
-    )
-
-    with pytest.raises(ValueError, match='missing a valid authorization code or state'):
-        manager._AccountManager__requestSessionToken()
-    assert post_calls == []
 
 
 def test_login_failure_reports_only_safe_provider_error_code():
@@ -1329,8 +1194,10 @@ def test_refresh_grant_rotates_and_persists_session_tokens(tmp_path, monkeypatch
     ]
     manager.access_token = None
     manager.refresh_token = None
+    manager.username = 'user@example.invalid'
+    manager.client_id = None
+    manager._requestDavinciConfiguration = lambda: ('discovered-client', 'policy')
     manager.decodeCachedToken = lambda token: {'subscriptionToken': 'test-ascendon-token'}
-    manager._cacheOidcToken = lambda token: None
     manager._requestEntitlementToken = lambda: None
     monkeypatch.setattr(xbmcvfs, 'translatePath', lambda path: str(tmp_path))
 
@@ -1343,13 +1210,15 @@ def test_refresh_grant_rotates_and_persists_session_tokens(tmp_path, monkeypatch
     assert manager.refresh_token == 'rotated-refresh-token'
     assert manager.session.calls[0][1] == {
         'grant_type': 'refresh_token',
-        'client_id': 'df7c78a7-b07c-4ec9-9e0e-9da2149e939f',
+        'client_id': 'discovered-client',
         'refresh_token': 'initial-refresh-token'
     }
     with open(tmp_path / 'f1tv_session.json', 'r', encoding='utf-8') as session_file:
         saved_session = json.load(session_file)
     assert saved_session['refresh_token'] == 'rotated-refresh-token'
     assert saved_session['access_token'] == 'new-access-token'
+    assert saved_session['username'] == 'user@example.invalid'
+    assert saved_session['client_id'] == 'discovered-client'
 
 
 def test_direct_password_login_saves_subscription_token(tmp_path, monkeypatch):
@@ -1375,7 +1244,7 @@ def test_direct_password_login_saves_subscription_token(tmp_path, monkeypatch):
             self.headers = {}
             self.posts = []
 
-        def get(self, url, headers=None):
+        def get(self, url, headers=None, timeout=None, **kwargs):
             if url == 'https://account.formula1.com/scripts/main.min.js':
                 manager.frontend_headers = headers
                 return DirectLoginResponse(text=(
@@ -1395,7 +1264,7 @@ def test_direct_password_login_saves_subscription_token(tmp_path, monkeypatch):
                 }
             })
 
-        def post(self, url, headers=None, data=None, json=None, allow_redirects=True):
+        def post(self, url, headers=None, data=None, json=None, allow_redirects=True, timeout=None, **kwargs):
             self.posts.append((url, headers, data, json))
             if url.endswith('/davinci/submit'):
                 manager.flow_headers = headers
@@ -1424,7 +1293,7 @@ def test_direct_password_login_saves_subscription_token(tmp_path, monkeypatch):
     )
     manager.decodeCachedToken = lambda token: {'subscriptionToken': 'direct-subscription-token'}
     manager._cacheOidcToken = lambda token: None
-    manager._saveSessionTokens = lambda access, refresh, expires: (
+    manager._saveSessionTokens = lambda access, refresh, expires, **kwargs: (
         setattr(manager, 'saved_session', (access, refresh, expires))
     )
     manager._requestEntitlementToken = lambda: setattr(manager, 'entitlement_requested', True)
@@ -1508,6 +1377,7 @@ def test_rejected_refresh_token_falls_back_to_configured_kodi_credentials():
     manager.session.responses = [ResponseStub(400, {'error': 'invalid_grant'})]
     manager.username = 'user@example.invalid'
     manager.password = 'test-password'
+    manager.client_id = 'discovered-client'
     fallback_calls = []
     manager._requestPasswordSession = lambda: fallback_calls.append(True)
 
@@ -1541,39 +1411,32 @@ def test_entitlement_uses_subscription_token_claim():
     manager._acceptTokenResponse({'access_token': 'oidc-access-token'})
 
     assert manager.session.calls[0][2]['AscendonToken'] == 'ascendon-token'
-    assert manager.session.headers['AscendonToken'] == 'ascendon-token'
-    assert manager.session.headers['EntitlementToken'] == 'entitlement-token'
+    assert manager.getAuthHeaders()['AscendonToken'] == 'ascendon-token'
+    assert manager.getAuthHeaders()['EntitlementToken'] == 'entitlement-token'
+    assert 'AscendonToken' not in manager.session.headers
+    assert 'EntitlementToken' not in manager.session.headers
 
 
-def test_session_uses_configured_refresh_token_when_no_profile_token(tmp_path, monkeypatch):
-    manager = AccountManager.__new__(AccountManager)
-    manager.session = SessionStub()
-    manager.access_token = None
-    manager.refresh_token = None
-    monkeypatch.setattr(xbmcvfs, 'translatePath', lambda path: str(tmp_path))
-    manager._configuredRefreshToken = lambda: 'configured-refresh-token'
-    manager._requestOidcConfiguration = lambda: ({}, 'https://id.formula1.com/as/token')
-    refresh_requests = []
-    manager._requestRefreshToken = lambda token, endpoint: refresh_requests.append((token, endpoint))
-
-    manager.__createSession__()
-
-    assert refresh_requests == [
-        ('configured-refresh-token', 'https://id.formula1.com/as/token')
-    ]
+def test_no_manual_refresh_token_setting():
+    with open(os.path.join(ROOT, 'resources', 'settings.xml'),
+              encoding='utf-8') as handle:
+        assert 'id="refresh_token"' not in handle.read()
+    assert not hasattr(AccountManager, '_configuredRefreshToken')
 
 
 def test_refresh_session_uses_persisted_refresh_token():
     manager = AccountManager.__new__(AccountManager)
     manager.refresh_token = None
-    manager._loadSessionTokens = lambda: {'refresh_token': 'profile-refresh-token'}
-    manager._configuredRefreshToken = lambda: ''
+    manager.username = 'user@example.invalid'
+    manager._loadSessionTokens = lambda: {
+        'refresh_token': 'profile-refresh-token',
+        'username': 'user@example.invalid'}
     manager._requestOidcConfiguration = lambda: (
         {},
         'https://id.formula1.com/as/token'
     )
     refresh_requests = []
-    manager._requestRefreshToken = lambda token, endpoint: refresh_requests.append(
+    manager._requestRefreshToken = lambda token, endpoint, client_id=None: refresh_requests.append(
         (token, endpoint)
     )
 
@@ -1617,3 +1480,494 @@ def test_entitlement_failure_includes_http_status_and_service_reason():
             'Unable to retrieve F1 TV entitlement '
             '(HTTP 403, FORBIDDEN: Entitlement access denied).'
         )
+
+
+def test_account_switch_ignores_previous_account_session(monkeypatch):
+    manager = AccountManager.__new__(AccountManager)
+    manager.username = 'new@example.invalid'
+    manager.password = 'new-password'
+    manager._loadSessionTokens = lambda: {
+        'username': 'old@example.invalid',
+        'access_token': 'old-access',
+        'refresh_token': 'old-refresh',
+        'expires_at': 9999999999
+    }
+    sign_ins = []
+    manager._requestPasswordSession = lambda: sign_ins.append(True)
+    manager._requestRefreshToken = lambda *a, **k: pytest.fail('old refresh must not be used')
+
+    manager.__createSession__()
+
+    assert sign_ins == [True]
+
+
+def test_refresh_rejection_falls_back_to_password_for_any_error():
+    manager = AccountManager.__new__(AccountManager)
+    manager.session = SessionStub()
+    manager.session.responses = [ResponseStub(400, {'error': 'invalid_client'})]
+    manager.username = 'user@example.invalid'
+    manager.password = 'test-password'
+    manager.client_id = 'only-client'
+    # Prevent the hardcoded fallback candidate from consuming a 2nd response:
+    # invalid_client with a next candidate would retry, so make the
+    # hardcoded id the same as the configured one via monkeypatching module.
+    import resources.lib.F1TVParser.AccountManager as am
+    original = am.__OIDC_CLIENT_ID__
+    am.__OIDC_CLIENT_ID__ = 'only-client'
+    try:
+        fallback = []
+        manager._requestPasswordSession = lambda: fallback.append(True)
+        manager._requestRefreshToken('refresh', 'https://id.formula1.com/as/token')
+    finally:
+        am.__OIDC_CLIENT_ID__ = original
+    assert fallback == [True]
+
+
+def test_entitlement_rejects_invalid_token_and_inactive_status():
+    manager = AccountManager.__new__(AccountManager)
+    manager.session = SessionStub()
+    manager.session.responses = [
+        ResponseStub(200, {'resultObj': {'entitlementToken': 'bad'}})
+    ]
+    manager.access_token = 'access'
+    manager.ascendon_token = 'ascendon'
+    manager.session_id = 'WEB-test'
+    manager.decodeCachedToken = lambda token: (_ for _ in ()).throw(ValueError('bad jwt'))
+    with pytest.raises(ValueError, match='invalid entitlement'):
+        manager._requestEntitlementToken()
+
+    manager.session.responses = [
+        ResponseStub(200, {'resultObj': {'entitlementToken': 'tok'}})
+    ]
+    manager.decodeCachedToken = lambda token: {'SubscriptionStatus': 123}
+    with pytest.raises(ValueError, match='not active'):
+        manager._requestEntitlementToken()
+
+
+def test_playback_endpoints_are_not_cached(monkeypatch):
+    cached_keys = []
+
+    class CacheStub:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def get(self, key):
+            cached_keys.append(('get', key))
+            return None
+        def set(self, key, blob, headers):
+            cached_keys.append(('set', key))
+
+    class Response:
+        status_code = 200
+        content = b'{"resultObj": {"entitlementToken": "secret"}}'
+        headers = {}
+        def json(self):
+            return {'resultObj': {'entitlementToken': 'secret'}}
+
+    class Session:
+        headers = {}
+        def get(self, url, params=None, data=None, headers=None, timeout=None, **kwargs):
+            assert timeout
+            return Response()
+
+    api = F1TV_API.__new__(F1TV_API)
+    api.language_segment = 'POR'
+    api.account_manager = types.SimpleNamespace(
+        getSession=lambda: Session(), username='user@example.invalid',
+        getAuthHeaders=lambda: {}
+    )
+    monkeypatch.setattr(api_module, 'Cache', CacheStub)
+
+    api.callAPI('/3.0/R/POR/WEB_HLS/ALL/CONTENT/PLAY',
+                params={'contentId': '1'})
+    api.callAPI('/3.0/R/POR/WEB_DASH/ALL/FEATURESTEERING/PRO/2')
+
+    assert cached_keys == []
+
+
+def test_conditional_headers_do_not_leak_between_requests(monkeypatch):
+    class CacheStub:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def get(self, key):
+            import time as _time
+            return {'fresh': False, 'timestamp': _time.time(), 'blob': '{"ok": true}',
+                    'headers': {'ETag': '"abc"'}}
+        def set(self, key, blob, headers):
+            pass
+        def touch(self, key, headers):
+            pass
+
+    seen_headers = []
+
+    class Response:
+        status_code = 200
+        content = b'{"ok": true}'
+        headers = {}
+        def json(self):
+            return {'ok': True}
+
+    class Session:
+        def __init__(self):
+            self.headers = {}
+        def get(self, url, params=None, data=None, headers=None, timeout=None, **kwargs):
+            seen_headers.append(dict(headers or {}))
+            return Response()
+
+    session = Session()
+    api = F1TV_API.__new__(F1TV_API)
+    api.language_segment = 'POR'
+    api.account_manager = types.SimpleNamespace(
+        getSession=lambda: session, username='u', getAuthHeaders=lambda: {}
+    )
+    monkeypatch.setattr(api_module, 'Cache', CacheStub)
+
+    api.callAPI('/2.0/R/POR/WEB_DASH/ALL/PAGE/395/PRO/2')
+
+    assert seen_headers[0]['If-None-Match'] == '"abc"'
+    assert 'If-None-Match' not in session.headers
+
+
+def test_dash_manifest_carries_entitlement_token():
+    api = F1TV_API.__new__(F1TV_API)
+    api.account_manager = types.SimpleNamespace(entitlement_token='ent-token')
+    api.getModernVideoCatalog = lambda content_id: {
+        'steering': {}, 'techPack': 'F1_FER',
+        'containers': [{'metadata': {'videoType': 'FER'}}]
+    }
+    api.getDashFeatureSteering = lambda *a, **k: {
+        'manifestUrl': 'https://example.invalid/video.mpd'
+    }
+    assert api.getModernManifest('123') == (
+        'https://example.invalid/video.mpd', 'mpd', 'ent-token'
+    )
+
+
+def test_repository_build_layout(tmp_path):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        'build_kodi_repository',
+        os.path.join(ROOT, '.github', 'scripts', 'build_kodi_repository.py')
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.build(tmp_path)
+
+    assert (tmp_path / 'addons.xml').is_file()
+    md5 = (tmp_path / 'addons.xml.md5').read_text().strip()
+    assert len(md5) == 32 and ' ' not in md5
+    addon_dir = tmp_path / 'plugin.video.f1tv'
+    zips = list(addon_dir.glob('plugin.video.f1tv-*.zip'))
+    assert len(zips) == 1
+    assert (addon_dir / (zips[0].name + '.md5')).is_file()
+    assert (addon_dir / 'icon.png').is_file()
+    assert list(addon_dir.glob('changelog-*.txt'))
+    repo_dir = tmp_path / 'repository.jimmiepsj'
+    assert list(repo_dir.glob('repository.jimmiepsj-*.zip'))
+    assert list(repo_dir.glob('repository.jimmiepsj-*.zip.md5'))
+    # Bootstrap copies stay at the root for the file manager.
+    assert (tmp_path / zips[0].name).is_file()
+    import zipfile
+    with zipfile.ZipFile(zips[0]) as archive:
+        names = archive.namelist()
+    assert 'plugin.video.f1tv/addon.xml' in names
+    assert not any(name.endswith('.har') for name in names)
+    assert not any('F1TV_URL_Doku' in name for name in names)
+    assert not any(name.startswith('plugin.video.f1tv/tests/') for name in names)
+
+
+def test_settings_route_bypasses_login(monkeypatch):
+    import importlib
+    plugin = importlib.import_module('resources.lib.plugin')
+    events = []
+    monkeypatch.setattr(sys, 'argv',
+                        ['plugin://plugin.video.f1tv/', '1', '?action=settings'])
+    monkeypatch.setattr(plugin, '_ADDON', types.SimpleNamespace(
+        openSettings=lambda: events.append('settings'),
+        getSetting=lambda key: '',
+        getAddonInfo=lambda key: '/tmp/icon.png'
+    ))
+    monkeypatch.setattr(plugin, '_api_manager', types.SimpleNamespace(
+        setLanguage=lambda language: events.append('language'),
+        login=lambda u, p: pytest.fail('settings must not require login')
+    ))
+    monkeypatch.setattr(plugin.xbmc, 'getLanguage', lambda **k: 'pt', raising=False)
+    monkeypatch.setattr(plugin.xbmc, 'ISO_639_1', 'iso', raising=False)
+    monkeypatch.setattr(plugin, 'xbmcplugin', types.SimpleNamespace(
+        endOfDirectory=lambda handle, succeeded=True, **kwargs: events.append(('end', succeeded))
+    ))
+    plugin.run()
+    assert events == ['language', 'settings', ('end', False)]
+
+
+def test_first_run_password_prompt_is_masked(monkeypatch):
+    import importlib
+    plugin = importlib.import_module('resources.lib.plugin')
+    settings = {'username': 'user@example.invalid', 'password': ''}
+    inputs = []
+
+    class Dialog:
+        def input(self, heading, **kwargs):
+            inputs.append((heading, kwargs))
+            return ' secret with spaces '
+        def notification(self, *args):
+            pass
+
+    monkeypatch.setattr(sys, 'argv', ['plugin://plugin.video.f1tv/', '1', ''])
+    monkeypatch.setattr(plugin, '_ADDON', types.SimpleNamespace(
+        getSetting=lambda key: settings.get(key, ''),
+        setSetting=lambda key, value: settings.__setitem__(key, value),
+        getAddonInfo=lambda key: '/tmp/icon.png',
+        getLocalizedString=lambda string_id: ''
+    ))
+    logins = []
+    monkeypatch.setattr(plugin, '_api_manager', types.SimpleNamespace(
+        setLanguage=lambda language: None,
+        login=lambda u, p: logins.append((u, p))
+    ))
+    monkeypatch.setattr(plugin.xbmc, 'getLanguage', lambda **k: 'pt', raising=False)
+    monkeypatch.setattr(plugin.xbmc, 'ISO_639_1', 'iso', raising=False)
+    monkeypatch.setattr(plugin.xbmcgui, 'Dialog', Dialog)
+    monkeypatch.setattr(plugin.xbmcgui, 'INPUT_ALPHANUM', 0, raising=False)
+    monkeypatch.setattr(plugin.xbmcgui, 'ALPHANUM_HIDE_INPUT', 1, raising=False)
+    monkeypatch.setattr(plugin, 'router', lambda params: None)
+
+    plugin.run()
+
+    assert inputs and inputs[0][1].get('option') == 1
+    # Password is not stripped.
+    assert logins == [('user@example.invalid', ' secret with spaces ')]
+
+
+def test_fixed_quality_properties_and_adaptive_opt_out(monkeypatch):
+    from resources.lib import cameras
+
+    class ListItem:
+        def __init__(self, path=None, **kwargs):
+            self.path = path
+            self.properties = {}
+        def setProperty(self, key, value):
+            self.properties[key] = value
+        def setLabel(self, label):
+            pass
+        def setArt(self, art):
+            pass
+
+    monkeypatch.setattr(cameras.xbmcgui, 'ListItem', ListItem, raising=False)
+    fixed = cameras.build_play_item(
+        lambda key: '1' if key == 'quality' else '',
+        'https://example.invalid/video.mpd', 'mpd', 'ent-token')
+    assert fixed.properties['inputstream.adaptive.stream_selection_type'] == 'fixed-res'
+    assert fixed.properties['inputstream.adaptive.chooser_resolution_max'] == '1080p'
+    assert fixed.properties['inputstream.adaptive.chooser_resolution_secure_max'] == '1080p'
+    assert 'EntitlementToken=ent-token' in fixed.properties[
+        'inputstream.adaptive.manifest_headers']
+
+    adaptive = cameras.build_play_item(
+        lambda key: '0' if key == 'quality' else '',
+        'https://example.invalid/video.m3u8', 'hls', None)
+    assert 'inputstream.adaptive.stream_selection_type' not in adaptive.properties
+
+
+def test_cached_entitlement_skips_network_request():
+    import time as time_module
+    manager = AccountManager.__new__(AccountManager)
+    manager.decodeCachedToken = lambda token: {
+        'subscriptionToken': 'ascendon', 'exp': time_module.time() + 3600}
+    manager._requestEntitlementToken = lambda: pytest.fail(
+        'cached entitlement must not hit the network')
+    stored = {
+        'entitlement_token': 'cached-entitlement',
+        'entitlement_expires_at': time_module.time() + 3600,
+    }
+    assert manager._tryStoredAccessToken(
+        'access', time_module.time() + 3600, stored) is True
+    assert manager.entitlement_token == 'cached-entitlement'
+
+
+def test_manifest_lookup_runs_in_parallel():
+    import time as time_module
+    api = F1TV_API.__new__(F1TV_API)
+    api.account_manager = types.SimpleNamespace(entitlement_token='ent')
+    api.last_streams = None
+
+    def slow(value):
+        time_module.sleep(0.25)
+        return value
+
+    api.getModernVideoCatalog = lambda content_id: slow({
+        'containers': [{'metadata': {'additionalStreams': [], 'pictureUrl': 'x'}}]})
+    api.getDashFeatureSteering = lambda *a, **k: slow(
+        {'manifestUrl': 'https://example.invalid/video.mpd'})
+    api._getModernHlsManifest = lambda content_id, channel_id=None: slow(
+        ('https://example.invalid/video.m3u8', 'hls', 'ent'))
+
+    started = time_module.time()
+    result = api.getModernManifest('123')
+    elapsed = time_module.time() - started
+
+    assert result == ('https://example.invalid/video.m3u8', 'hls', 'ent')
+    assert elapsed < 0.45  # catalog + HLS in parallel, DASH not requested
+    assert api.last_streams['content_id'] == '123'
+
+
+def test_camera_key_notifies_service_instead_of_running_plugin():
+    with open(os.path.join(ROOT, 'service.py'), encoding='utf-8') as handle:
+        service = handle.read()
+    assert 'NotifyAll(plugin.video.f1tv,select_camera)' in service
+    assert 'RunPlugin(plugin://plugin.video.f1tv/?action=select_camera)' not in service
+
+
+def test_select_camera_route_bypasses_login(monkeypatch):
+    import importlib
+    plugin = importlib.import_module('resources.lib.plugin')
+    events = []
+    monkeypatch.setattr(sys, 'argv',
+                        ['plugin://plugin.video.f1tv/', '1', '?action=select_camera'])
+    monkeypatch.setattr(plugin, '_api_manager', types.SimpleNamespace(
+        setLanguage=lambda language: events.append('language'),
+        login=lambda u, p: pytest.fail('camera menu must not sign in first')
+    ))
+    monkeypatch.setattr(plugin.xbmc, 'getLanguage', lambda **k: 'pt', raising=False)
+    monkeypatch.setattr(plugin.xbmc, 'ISO_639_1', 'iso', raising=False)
+    monkeypatch.setattr(plugin, 'select_camera', lambda: events.append('cameras'))
+    plugin.run()
+    assert events == ['language', 'cameras']
+
+
+def test_hls_preferred_and_dash_only_as_fallback():
+    api = F1TV_API.__new__(F1TV_API)
+    api.account_manager = types.SimpleNamespace(entitlement_token='ent')
+    api.last_streams = None
+    api.getModernVideoCatalog = lambda content_id: {
+        'containers': [{'metadata': {'additionalStreams': [], 'pictureUrl': 'x'}}]}
+    api._getModernHlsManifest = lambda content_id, channel_id=None: (
+        'https://example.invalid/video.m3u8', 'hls', 'ent')
+    api.getDashFeatureSteering = lambda *a, **k: pytest.fail(
+        'DASH/Widevine must not be requested when HLS serves the content')
+
+    assert api.getModernManifest('123') == (
+        'https://example.invalid/video.m3u8', 'hls', 'ent')
+
+    api._manifest_cache.clear()
+    api._getModernHlsManifest = lambda content_id, channel_id=None: (
+        None, None, 'ent')
+    api.getDashFeatureSteering = lambda *a, **k: {
+        'manifestUrl': 'https://example.invalid/video.mpd'}
+    assert api.getModernManifest('123') == (
+        'https://example.invalid/video.mpd', 'mpd', 'ent')
+
+
+def test_hls_play_item_has_no_entitlement_headers(monkeypatch):
+    from resources.lib import cameras
+
+    class ListItem:
+        def __init__(self, path=None, **kwargs):
+            self.properties = {}
+        def setProperty(self, key, value):
+            self.properties[key] = value
+        def setLabel(self, label):
+            pass
+        def setArt(self, art):
+            pass
+
+    monkeypatch.setattr(cameras.xbmcgui, 'ListItem', ListItem, raising=False)
+    item = cameras.build_play_item(
+        lambda key: '1' if key == 'quality' else '',
+        'https://example.invalid/video.m3u8', 'hls', 'ent-token')
+    assert 'inputstream.adaptive.manifest_headers' not in item.properties
+    assert 'inputstream.adaptive.stream_headers' not in item.properties
+    assert 'inputstream.adaptive.license_key' not in item.properties
+
+
+
+
+def test_corrupt_session_file_falls_back_to_empty(tmp_path, monkeypatch):
+    manager = AccountManager.__new__(AccountManager)
+    session_file = tmp_path / 'f1tv_session.json'
+    session_file.write_text('{not json', encoding='utf-8')
+    manager._sessionFilePath = lambda: str(session_file)
+    assert manager._loadSessionTokens() == {}
+    session_file.write_text('["not", "a", "dict"]', encoding='utf-8')
+    assert manager._loadSessionTokens() == {}
+
+
+def test_malformed_hls_feeds_do_not_break_fallback():
+    api = F1TV_API.__new__(F1TV_API)
+    api.getModernPlayback = lambda content_id, channel_id=None: {
+        'entitlementToken': 'ent',
+        'tme': {'feeds': [{'url': 42}, 'junk', {'url': 'https://x/v.m3u8'}]},
+    }
+    assert api._getModernHlsManifest('1') == ('https://x/v.m3u8', 'hls', 'ent')
+    api.getModernPlayback = lambda content_id, channel_id=None: {
+        'tme': {'feeds': {'url': 'https://x/v.m3u8'}}}
+    assert api._getModernHlsManifest('1')[0] is None
+
+
+def test_camera_fallback_flag_set_when_channel_unavailable():
+    api = F1TV_API.__new__(F1TV_API)
+    api.account_manager = types.SimpleNamespace(entitlement_token='ent')
+    api.last_streams = None
+    api.getModernVideoCatalog = lambda content_id: {'containers': []}
+    api._getModernHlsManifest = lambda content_id, channel_id=None: (
+        (None, None, 'ent') if channel_id else
+        ('https://example.invalid/main.m3u8', 'hls', 'ent'))
+    result = api.getModernManifest('123', channel_id='999')
+    assert result[1] == 'hls'
+    assert api.last_channel_fallback is True
+
+
+def test_no_dead_settings_or_legacy_routes():
+    with open(os.path.join(ROOT, 'resources', 'settings.xml'),
+              encoding='utf-8') as handle:
+        settings = handle.read()
+    for dead in ('id="debug"', 'id="license_url"', 'id="license_api_key"'):
+        assert dead not in settings
+    with open(os.path.join(ROOT, 'resources', 'lib', 'plugin.py'),
+              encoding='utf-8') as handle:
+        plugin_source = handle.read()
+    for dead in ('list_seasons', 'playEpisode', 'getCorrectedM3U8'):
+        assert dead not in plugin_source
+    assert not os.path.exists(
+        os.path.join(ROOT, 'resources', 'lib', 'kodiutils.py'))
+
+
+def test_parsed_rails_cache_serves_without_network(monkeypatch):
+    api = F1TV_API.__new__(F1TV_API)
+    api.language_segment = 'POR'
+    api.account_manager = types.SimpleNamespace(username='u')
+    rails = [{'id': '1', 'title': 'Rail', 'items': []}]
+    api._parsed_cache_get = lambda kind, identifier, max_age=None: rails
+    api._getHomeRailsUncached = lambda **kwargs: (_ for _ in ()).throw(
+        AssertionError('network path must not run'))
+    assert api.getHomeRails() == rails
+
+
+def test_catalog_cache_strips_signed_playback_urls():
+    stripped = F1TV_API._strip_playback_urls(
+        {'a': [{'playbackUrl': 'https://signed', 'channelId': 7}]})
+    assert stripped == {'a': [{'channelId': 7}]}
+
+
+def test_reuse_language_invoker_enabled():
+    with open(os.path.join(ROOT, 'addon.xml'), encoding='utf-8') as handle:
+        assert '<reuselanguageinvoker>true</reuselanguageinvoker>' in handle.read()
+
+
+
+
+def test_repeat_search_served_from_cache():
+    api = F1TV_API.__new__(F1TV_API)
+    api.language_segment = 'POR'
+    api.account_manager = types.SimpleNamespace(username='u')
+    api._parsed_memory = {}
+    api._parsed_cache_get = lambda kind, identifier, max_age=None: [{'id': 1}]
+    api._parsed_cache_age = lambda kind, identifier: 10
+    api._getModernSearchUncached = lambda query: (_ for _ in ()).throw(
+        AssertionError('network path must not run'))
+    assert api.getModernSearch('Monaco') == [{'id': 1}]
+
+

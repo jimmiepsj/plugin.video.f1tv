@@ -1,3 +1,53 @@
+v0.1.14
+- Navegação e reprodução instantâneas: login uma única vez ao abrir o
+  addon, sessão salva e reutilizada em todas as telas e vídeos (também
+  entre reinicializações do Kodi, renovada em segundo plano antes de
+  expirar) e pré-carga somente da próxima tela — páginas-filhas e as URLs
+  assinadas dos vídeos exibidos — para os menus abrirem do cache e o
+  primeiro clique num vídeo começar a tocar na hora, em 1080p fixo por
+  padrão
+- Seleção de câmeras dentro do vídeo: tecla C (configurável) ou botão
+  amarelo do controle; o menu abre instantaneamente dos dados salvos no
+  início da reprodução e a posição atual é mantida (transmissões ao vivo
+  entram no ponto mais recente). Câmera indisponível volta ao feed
+  principal com aviso na tela
+- HLS preferencial para todos os vídeos (a URL assinada não precisa de
+  licença); DASH/Widevine somente como alternativa. Áudio ambiente, sem
+  narração, selecionado automaticamente quando disponível
+- Página inicial com os vídeos do carrossel no topo e o menu abaixo;
+  rótulos do menu traduzidos localmente com termos de corrida (o endpoint
+  MENU devolve inglês mesmo quando outro idioma é pedido) e todos os
+  textos do addon seguindo o idioma do Kodi
+- Subseções internas sempre em visualização Parede, para as miniaturas
+  aparecerem; subpasta de item único repetindo o pai é achatada em todos
+  os contextos; temporadas do arquivo listam todos os eventos, a pasta
+  das temporadas recentes é rotulada pela faixa de anos, títulos de
+  temporada repetidos ganham o ano e vídeos duplicados (mesmo link/id) são
+  removidos
+- Sessão vinculada à conta configurada e sempre gravada após o login,
+  mesmo quando a resposta não traz refresh token; renovação com o mesmo
+  client_id do login, com alternativa de login direto; arquivo de sessão
+  corrompido não trava mais o addon
+- Dados de reprodução/entitlement nunca gravados em cache no disco; cache
+  do catálogo por conta, limitado e podado; tempos-limite em todas as
+  requisições; cabeçalhos de autenticação não vazam entre requisições
+- Configurações acessíveis mesmo quando o login falha; senha mascarada;
+  erros mostram notificação em vez de travar ou deixar lista quebrada;
+  cancelar a reprodução não pula mais para o próximo vídeo
+- Telas legadas e código morto removidos (temporadas/circuitos/sets/
+  episódios/canais antigos, login pelo navegador, configurações e
+  módulos sem uso)
+- Modo TV nos Programas do Kodi: janela em tela cheia com barra lateral
+  das seções da home (incluindo Temporada atual e Arquivo com todas as
+  temporadas navegáveis), grade de miniaturas 16:9 com cantos
+  arredondados, duração do vídeo no canto da miniatura, destaque forte
+  do item selecionado, logo F1TV nas cores originais e animação de
+  slide/fade ao exibir o conteúdo; reprodução pelo mesmo caminho do
+  plugin, com menu de câmeras na tecla C. Título de exibição do addon
+  somente "F1TV"
+- Layout do repositório Kodi corrigido (zip em datadir/<addon.id>/ com
+  .zip.md5); publicação somente a partir da main, após os testes passarem
+
 v0.1.12
 - Add camera selection for sessions with onboards: "Cameras / Onboards" item in the context menu and a camera chooser before playback (setting: Ask which camera to play)
 - A selected camera is requested from the HLS endpoint first, so the right feed plays

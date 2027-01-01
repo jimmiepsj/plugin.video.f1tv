@@ -165,3 +165,19 @@ msgstr "Could not switch camera."
 msgctxt "#40056"
 msgid "Home"
 msgstr "Home"
+
+msgctxt "#40057"
+msgid "Camera menu button"
+msgstr ""
+
+msgctxt "#40058"
+msgid "Press the remote or keyboard button you want to use to open the camera menu during playback. Press Back to skip."
+msgstr ""
+
+msgctxt "#40059"
+msgid "Button mapped: it now opens the camera menu during playback."
+msgstr ""
+
+msgctxt "#40060"
+msgid "Map a button for the camera menu"
+msgstr ""
